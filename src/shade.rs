@@ -804,6 +804,54 @@ pub fn pan_shift(src: &[u32], dst: &mut [u32], width: u32, height: u32, dx: i64,
     }
 }
 
+/// Row-copy threshold below which `pan_shift_in` stays serial: below this
+/// the Rayon split/join costs more than copying the body.
+const PAN_SHIFT_PAR_MIN_PIXELS: usize = 64 * 1024;
+
+/// [`pan_shift`] on the render pool. The body rows are disjoint copies, so
+/// spreading them changes no pixel; small pans stay serial to avoid a
+/// barrier for a few rows.
+#[allow(clippy::too_many_arguments)]
+fn pan_shift_in(
+    src: &[u32],
+    dst: &mut [u32],
+    width: u32,
+    height: u32,
+    dx: i64,
+    dy: i64,
+    pool: Option<&rayon::ThreadPool>,
+) {
+    debug_assert_eq!(src.len(), dst.len());
+    let (w, h) = (width as usize, height as usize);
+    if dx == 0 && dy == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let col_lo = (0i64).max(-dx) as usize;
+    let col_hi = (w as i64).min(w as i64 - dx) as usize;
+    let row_lo = (0i64).max(dy) as usize;
+    let row_hi = (h as i64).min(h as i64 + dy) as usize;
+    let body_pixels = (row_hi.saturating_sub(row_lo)).saturating_mul(col_hi.saturating_sub(col_lo));
+    if body_pixels < PAN_SHIFT_PAR_MIN_PIXELS || row_hi.saturating_sub(row_lo) < 2 {
+        pan_shift(src, dst, width, height, dx, dy);
+        return;
+    }
+    let rows = &mut dst[row_lo * w..row_hi * w];
+    let mut copy_rows = || {
+        rows.par_chunks_mut(w).enumerate().for_each(|(ri, line)| {
+            let y = row_lo + ri;
+            let s = (y as i64 - dy) * w as i64;
+            line[col_lo..col_hi].copy_from_slice(
+                &src[(s + col_lo as i64 + dx) as usize..(s + col_hi as i64 + dx) as usize],
+            );
+        });
+    };
+    match pool {
+        Some(p) => p.install(copy_rows),
+        None => copy_rows(),
+    }
+}
+
 /// Render a frame that is a pure integer-pixel pan of `prev` — same `step`
 /// (hence the same depth, and so the same palette), same size, the view
 /// centre shifted by an exact pixel multiple: translate `prev`'s pixels into
@@ -1022,6 +1070,52 @@ pub(crate) fn render_blit_diag(
         Some((prev, dx, dy, prev_meta)),
         Some(diag),
     )
+}
+
+/// Minimum column span worth column-tiling, and minimum width of a column
+/// tile. Both are multiples of the 8-pixel SIMD group width so a tile never
+/// splits a group (a tile boundary is anchored on the region's own `c0`).
+const MIN_TILED_COLS: usize = 128;
+const MIN_TILE_COLS: usize = 64;
+
+/// Pick the column-tile width for a region, or zero to render it untiled.
+/// Short regions (fewer rows than the pool can use) are split across their
+/// columns; wide rows with few rows on screen are the drag-strip case. Tile
+/// widths, and thus every tile start relative to the region's `c0`, are
+/// multiples of 8 columns, preserving group lanes and the scalar tail.
+fn column_tile_width(cols: usize, region_rows: usize, threads: usize) -> usize {
+    if cols < MIN_TILED_COLS || region_rows == 0 || region_rows.saturating_mul(2) > threads {
+        return 0;
+    }
+    let desired = threads.div_ceil(region_rows);
+    if desired <= 1 {
+        return 0;
+    }
+    let max_chunks = (cols / MIN_TILE_COLS).max(1);
+    let chunks = desired.min(max_chunks);
+    if chunks <= 1 {
+        return 0;
+    }
+    let groups = cols / 8;
+    if groups < 2 {
+        return 0;
+    }
+    let mut tile = groups.div_ceil(chunks) * 8;
+    if tile >= cols {
+        return 0;
+    }
+    loop {
+        if tile < MIN_TILE_COLS {
+            return 0;
+        }
+        let rem = cols % tile;
+        // `rem == 0` is an exact tiling; `rem >= 8` leaves the final tile
+        // with at least one full 8-pixel group (plus any scalar tail).
+        if rem == 0 || rem >= 8 {
+            return tile;
+        }
+        tile -= 8;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1356,7 +1450,7 @@ fn render_impl(
     let regions: &[Region] = if let Some((prev, dx, dy, prev_meta)) = blit {
         if prev_meta == meta && meta.seed_skip == 0 {
             let t_pan = if collect { Some(std::time::Instant::now()) } else { None };
-            pan_shift(prev, out, width, height, dx, dy);
+            pan_shift_in(prev, out, width, height, dx, dy, pool);
             if let Some(t0) = t_pan {
                 timings.pan_shift_ms = t0.elapsed().as_secs_f64() * 1e3;
             }
@@ -1371,89 +1465,161 @@ fn render_impl(
         regions
     };
     // The rows to render: the whole frame for an empty `regions`, or the
-    // given sub-rectangles (drag-blit edge strips). The rows are
-    // independent, so they run directly or spread over the caller's rayon
-    // pool (the app's worker's budget-sized pool): the split changes no
-    // pixel — only the wall time. Per-row outcome counts go straight to
-    // the atomics.
+    // given sub-rectangles (drag-blit edge strips). All regions share one
+    // row pass and one pool install so disjoint strips do not pay a barrier
+    // each; short regions split into 8-pixel-aligned column tiles. The
+    // split changes no pixel, outcome count, or region order — only wall
+    // time. Per-row outcome counts go straight to the atomics.
     let full = Region { cols: (0, width as usize), rows: (0, height as usize) };
     let regions: &[Region] = if regions.is_empty() { std::slice::from_ref(&full) } else { regions };
     let t_rows = if collect { Some(std::time::Instant::now()) } else { None };
+    let render_span = |line: &mut [u32],
+                       cols: std::ops::Range<usize>,
+                       shift_cols: usize,
+                       row_off_px: f64,
+                       dy: f64|
+     -> [usize; 3] {
+        // A column-tile span starts at global column `shift_cols`; shifting
+        // half_w by that exact integer makes local `col - half_w'` equal the
+        // full-row `(shift_cols + col) - half_w` bit-for-bit (all values are
+        // half-integers below 2^53), so the existing row kernels run on the
+        // disjoint span with identical group lanes, preclassify bounds and
+        // pixel coordinates.
+        let shifted_frame;
+        let frame_ref: &FrameCtx<'_> = if shift_cols == 0 {
+            &frame
+        } else {
+            shifted_frame = FrameCtx { half_w: frame.half_w - shift_cols as f64, ..frame };
+            &shifted_frame
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let shifted_consts;
+        let mut counts = [0usize; 3];
+        if direct {
+            for (i, px) in line[cols.start..cols.end].iter_mut().enumerate() {
+                let xoff_px = (cols.start + i) as f64 - frame_ref.half_w;
+                if preclassify && in_interior(cx0 + xoff_px * step, cy0 + dy) {
+                    *px = palette.interior;
+                    continue;
+                }
+                let (cx, cy) = pixel_coord(&cre, &cim, coord_frac, xoff_px, row_off_px, step);
+                *px = shade(&cx, &cy, max_iter, &palette);
+            }
+        } else {
+            let mut col = cols.start;
+            #[cfg(target_arch = "aarch64")]
+            if groups {
+                let interior = |col: usize| {
+                    preclassify
+                        && in_interior(cx0 + (col as f64 - frame_ref.half_w) * step, cy0 + dy)
+                };
+                counts = crate::simd_neon::shade_row(
+                    frame_ref, line, cols.clone(), row_off_px, interior, &palette,
+                );
+                col = cols.end;
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            if groups {
+                let consts_ref: &crate::simd::GroupConsts = if shift_cols == 0 {
+                    group_consts.as_ref().expect("groups implies consts")
+                } else {
+                    shifted_consts = unsafe { crate::simd::group_consts(frame_ref, &palette) };
+                    &shifted_consts
+                };
+                let (end, group_counts) = unsafe {
+                    crate::simd::shade_row_groups(
+                        frame_ref,
+                        consts_ref,
+                        col,
+                        cols.end,
+                        row_off_px,
+                        preclassify,
+                        cx0,
+                        cy0,
+                        dy,
+                        &palette,
+                        line,
+                    )
+                };
+                col = end;
+                for k in 0..3 {
+                    counts[k] += group_counts[k];
+                }
+            }
+            for (i, px) in line[col..cols.end].iter_mut().enumerate() {
+                let xoff_px = (col + i) as f64 - frame_ref.half_w;
+                if preclassify && in_interior(cx0 + xoff_px * step, cy0 + dy) {
+                    *px = palette.interior;
+                    counts[1] += 1;
+                    continue;
+                }
+                let (color, outcome) = shade_perturbed(frame_ref, xoff_px, row_off_px, &palette);
+                *px = color;
+                counts[outcome as usize] += 1;
+            }
+        }
+        counts
+    };
+    let mut row_lo = usize::MAX;
+    let mut row_hi = 0usize;
     for region in regions {
-        let (c0, c1) = region.cols;
-        let (r0, r1) = region.rows;
+        if region.cols.0 < region.cols.1 && region.rows.0 < region.rows.1 {
+            row_lo = row_lo.min(region.rows.0);
+            row_hi = row_hi.max(region.rows.1);
+        }
+    }
+    if row_lo < row_hi {
+        let threads = match pool {
+            Some(p) => p.current_num_threads(),
+            None => rayon::current_num_threads(),
+        };
+        let w = width as usize;
         let mut render_rows = || {
-            out.par_chunks_mut(width as usize)
-                .enumerate()
-                .skip(r0)
-                .take(r1 - r0)
-                .for_each(|(row, line)| {
-                    // Row 0 is the top of the screen = larger imaginary part.
-                    let yoff_px = half_h - row as f64;
-                    let dy = yoff_px * step;
-                    let mut counts = [0usize; 3];
-                    if direct {
-                        for (i, px) in line[c0..c1].iter_mut().enumerate() {
-                            let xoff_px = (c0 + i) as f64 - half_w;
-                            if preclassify && in_interior(cx0 + xoff_px * step, cy0 + dy) {
-                                *px = palette.interior;
-                                continue;
-                            }
-                            let (cx, cy) = pixel_coord(&cre, &cim, coord_frac, xoff_px, yoff_px, step);
-                            *px = shade(&cx, &cy, max_iter, &palette);
+            let rows = &mut out[row_lo * w..row_hi * w];
+            rows.par_chunks_mut(w).enumerate().for_each(|(ri, line)| {
+                let row = row_lo + ri;
+                // Row 0 is the top of the screen = larger imaginary part.
+                let yoff_px = half_h - row as f64;
+                let dy = yoff_px * step;
+                let mut counts = [0usize; 3];
+                for region in regions {
+                    let (c0, c1) = region.cols;
+                    let (r0, r1) = region.rows;
+                    if c0 >= c1 || row < r0 || row >= r1 {
+                        continue;
+                    }
+                    let tile_cols = column_tile_width(c1 - c0, r1 - r0, threads);
+                    if tile_cols > 0 {
+                        let tile_counts = line[c0..c1]
+                            .par_chunks_mut(tile_cols)
+                            .enumerate()
+                            .map(|(k, span)| {
+                                let base = c0 + k * tile_cols;
+                                render_span(span, 0..span.len(), base, yoff_px, dy)
+                            })
+                            .reduce(
+                                || [0usize; 3],
+                                |mut a, b| {
+                                    for i in 0..3 {
+                                        a[i] += b[i];
+                                    }
+                                    a
+                                },
+                            );
+                        for i in 0..3 {
+                            counts[i] += tile_counts[i];
                         }
                     } else {
-                        let mut col = c0;
-                        #[cfg(target_arch = "aarch64")]
-                        if groups {
-                            let interior = |col: usize| {
-                                preclassify && in_interior(cx0 + (col as f64 - half_w) * step, cy0 + dy)
-                            };
-                            counts = crate::simd_neon::shade_row(
-                                &frame, line, c0..c1, yoff_px, interior, &palette,
-                            );
-                            col = c1;
-                        }
-                        #[cfg(not(target_arch = "aarch64"))]
-                        if groups {
-                            let consts = group_consts.as_ref().expect("groups implies consts");
-                            let (end, group_counts) = unsafe {
-                                crate::simd::shade_row_groups(
-                                    &frame,
-                                    consts,
-                                    col,
-                                    c1,
-                                    yoff_px,
-                                    preclassify,
-                                    cx0,
-                                    cy0,
-                                    dy,
-                                    &palette,
-                                    line,
-                                )
-                            };
-                            col = end;
-                            for k in 0..3 {
-                                counts[k] += group_counts[k];
-                            }
-                        }
-                        for (i, px) in line[col..c1].iter_mut().enumerate() {
-                            let xoff_px = (col + i) as f64 - half_w;
-                            if preclassify && in_interior(cx0 + xoff_px * step, cy0 + dy) {
-                                *px = palette.interior;
-                                counts[1] += 1;
-                                continue;
-                            }
-                            let (color, outcome) =
-                                shade_perturbed(&frame, xoff_px, yoff_px, &palette);
-                            *px = color;
-                            counts[outcome as usize] += 1;
+                        let seg_counts = render_span(line, c0..c1, 0, yoff_px, dy);
+                        for i in 0..3 {
+                            counts[i] += seg_counts[i];
                         }
                     }
-                    PERT_ESCAPED.fetch_add(counts[0], Ordering::Relaxed);
-                    PERT_INTERIOR.fetch_add(counts[1], Ordering::Relaxed);
-                    PERT_FALLBACK.fetch_add(counts[2], Ordering::Relaxed);
-                });
+                }
+                PERT_ESCAPED.fetch_add(counts[0], Ordering::Relaxed);
+                PERT_INTERIOR.fetch_add(counts[1], Ordering::Relaxed);
+                PERT_FALLBACK.fetch_add(counts[2], Ordering::Relaxed);
+            });
         };
         match pool {
             Some(p) => p.install(render_rows),
@@ -2502,6 +2668,7 @@ pub(crate) fn shade_group_scalar(
 /// and the reference point's offset in pixel units from the view centre
 /// (so per-pixel `dc = (pixel_offset − ref_offset) · step` is computed
 /// directly and consistently on every path).
+#[derive(Clone, Copy)]
 pub(crate) struct FrameCtx<'a> {
     pub reference: &'a ReferenceOrbitN,
     pub center_re: &'a FxN,
@@ -5658,6 +5825,200 @@ mod tests {
             let strip_px = horiz.map_or(0, |r| (r.cols.1 - r.cols.0) * (r.rows.1 - r.rows.0))
                 + vert.map_or(0, |r| (r.cols.1 - r.cols.0) * (r.rows.1 - r.rows.0));
             assert_eq!(strip_px + mapped, w * h, "(dx={dx}, dy={dy}) strips + body ≠ frame");
+        }
+    }
+
+    /// Render explicit sub-rectangles through [`render_impl`] into a sentinel
+    /// buffer, with a fresh orbit, for the region/tiling exactness tests.
+    fn render_regions_exact(
+        pool: Option<&rayon::ThreadPool>,
+        view: &View,
+        w: u32,
+        h: u32,
+        regions: &[Region],
+        direct: bool,
+    ) -> (Vec<u32>, RenderMeta) {
+        let mut orbit = ReferenceOrbitN::new();
+        let mut out = vec![u32::MAX; (w * h) as usize];
+        let (meta, _) = render_impl(
+            view,
+            view.scale,
+            w,
+            h,
+            &mut out,
+            direct,
+            pool,
+            &mut orbit,
+            regions,
+            None,
+            None,
+        );
+        (out, meta)
+    }
+
+    /// A combined multi-region render must match rendering each region on
+    /// its own (same pixels, same metadata, same summed outcome counters),
+    /// and region order must keep any overlap's last-writer result.
+    fn assert_combined_regions_match_separate(
+        pool: &rayon::ThreadPool,
+        view: &View,
+        w: u32,
+        h: u32,
+        regions: &[Region],
+        direct: bool,
+    ) {
+        let _ = perturbation_stats();
+        let (combined, meta) = render_regions_exact(Some(pool), view, w, h, regions, direct);
+        let combined_stats = perturbation_stats();
+        let mut expected = vec![u32::MAX; (w * h) as usize];
+        let mut expected_meta = None;
+        let mut expected_stats = (0usize, 0usize, 0usize);
+        for region in regions {
+            let _ = perturbation_stats();
+            let (buf, m) =
+                render_regions_exact(Some(pool), view, w, h, std::slice::from_ref(region), direct);
+            let s = perturbation_stats();
+            expected_stats.0 += s.0;
+            expected_stats.1 += s.1;
+            expected_stats.2 += s.2;
+            for y in region.rows.0..region.rows.1 {
+                let start = y * w as usize;
+                expected[start + region.cols.0..start + region.cols.1]
+                    .copy_from_slice(&buf[start + region.cols.0..start + region.cols.1]);
+            }
+            expected_meta = Some(m);
+        }
+        assert_eq!(combined, expected, "combined regions changed pixels");
+        assert_eq!(meta, expected_meta.unwrap(), "combined regions changed metadata");
+        assert_eq!(combined_stats, expected_stats, "combined regions changed outcome counts");
+    }
+
+    #[test]
+    fn combined_regions_match_separate_region_renders_exact() {
+        let _lock = FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _globals = TestGlobals;
+        set_adaptive_norm(true);
+        set_analytic_interior(true);
+        set_sa_skip(false);
+        set_simd_groups(true);
+        use rayon::ThreadPoolBuilder;
+        let pool = ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let views = [
+            View::new(0.3221, 0.0493, crate::view::BASE_SCALE),
+            View::new(0.0, 0.0, crate::view::BASE_SCALE),
+            View::default(),
+        ];
+        let sizes = [(67u32, 23u32), (129, 37), (31, 17)];
+        let pans = [(1i64, 0i64), (0, 1), (1, 1), (-1, 1), (5, -3), (-7, 4), (12, -9), (0, -2)];
+        for view in &views {
+            for &(w, h) in &sizes {
+                for &(dx, dy) in &pans {
+                    let (horizontal, vertical) = pan_strips(dx, dy, w, h);
+                    let regions: Vec<Region> = [horizontal, vertical].into_iter().flatten().collect();
+                    if regions.is_empty() {
+                        continue;
+                    }
+                    assert_combined_regions_match_separate(&pool, view, w, h, &regions, false);
+                }
+            }
+        }
+        // More than two regions (row-disjoint bands with different column
+        // spans), plus an overlapping pair whose later region must win.
+        let (w, h) = (97u32, 29u32);
+        let view = View::new(0.3221, 0.0493, crate::view::BASE_SCALE);
+        let bands = [
+            Region { cols: (0, 97), rows: (0, 3) },
+            Region { cols: (11, 83), rows: (3, 17) },
+            Region { cols: (20, 97), rows: (17, 29) },
+        ];
+        assert_combined_regions_match_separate(&pool, &view, w, h, &bands, false);
+        let overlap = [
+            Region { cols: (10, 60), rows: (2, 6) },
+            Region { cols: (30, 80), rows: (4, 5) },
+        ];
+        assert_combined_regions_match_separate(&pool, &view, w, h, &overlap, false);
+    }
+
+    #[test]
+    fn column_tiling_matches_untiled_group_and_scalar_renders() {
+        let _lock = FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _globals = TestGlobals;
+        set_adaptive_norm(true);
+        set_analytic_interior(true);
+        set_sa_skip(false);
+        use rayon::ThreadPoolBuilder;
+        // One thread never column-tiles; eight threads tile the short rows.
+        let pool1 = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let pool8 = ThreadPoolBuilder::new().num_threads(8).build().unwrap();
+        let (w, h) = (301u32, 41u32);
+        let regions_cases: Vec<Vec<Region>> = vec![
+            // One full-width row (horizontal drag strip).
+            vec![Region { cols: (0, w as usize), rows: (0, 1) }],
+            // Non-8-aligned left edge, short row band.
+            vec![Region { cols: (133, w as usize), rows: (5, 9) }],
+            // The actual two-strip pan shape: tiled horizontal strip, narrow
+            // untiled vertical strip.
+            vec![
+                Region { cols: (0, w as usize), rows: (0, 1) },
+                Region { cols: (w as usize - 16, w as usize), rows: (1, h as usize) },
+            ],
+            // Another odd column start with a shorter span.
+            vec![Region { cols: (17, w as usize), rows: (10, 14) }],
+        ];
+        let views = [
+            View::new(0.3221, 0.0493, crate::view::BASE_SCALE),
+            View::new(0.0, 0.0, crate::view::BASE_SCALE),
+        ];
+        let mut saw_interior = false;
+        for groups_on in [true, false] {
+            set_simd_groups(groups_on);
+            for view in &views {
+                for regions in &regions_cases {
+                    let _ = perturbation_stats();
+                    let (untiled, meta_untiled) =
+                        render_regions_exact(Some(&pool1), view, w, h, regions, false);
+                    let stats_untiled = perturbation_stats();
+                    let (tiled, meta_tiled) =
+                        render_regions_exact(Some(&pool8), view, w, h, regions, false);
+                    let stats_tiled = perturbation_stats();
+                    assert_eq!(tiled, untiled, "groups={groups_on}: tiling changed pixels");
+                    assert_eq!(meta_tiled, meta_untiled);
+                    assert_eq!(stats_tiled, stats_untiled, "groups={groups_on}: tiling changed counts");
+                    saw_interior |= stats_tiled.1 > 0;
+                }
+            }
+        }
+        assert!(saw_interior, "expected shallow views to exercise analytic interior preclassification");
+        // The direct path uses the same shifted column coordinates.
+        set_simd_groups(true);
+        let (dw, dh) = (301u32, 3u32);
+        let direct_region = [Region { cols: (0, dw as usize), rows: (0, 1) }];
+        let view = View::new(0.3221, 0.0493, crate::view::BASE_SCALE);
+        let _ = perturbation_stats();
+        let (direct_untiled, meta_untiled) =
+            render_regions_exact(Some(&pool1), &view, dw, dh, &direct_region, true);
+        let (direct_tiled, meta_tiled) =
+            render_regions_exact(Some(&pool8), &view, dw, dh, &direct_region, true);
+        assert_eq!(direct_tiled, direct_untiled, "direct path tiling changed pixels");
+        assert_eq!(meta_tiled, meta_untiled);
+        assert_eq!(perturbation_stats(), (0, 0, 0));
+    }
+
+    /// The pooled row-copy path used by `render_impl` (above the parallel
+    /// threshold) must produce the same translated framebuffer as the serial
+    /// [`pan_shift`], bit for bit.
+    #[test]
+    fn pooled_pan_shift_matches_serial() {
+        let (w, h) = (512u32, 512u32);
+        let src: Vec<u32> = (0..w * h).map(|i| i.wrapping_mul(2654435761)).collect();
+        use rayon::ThreadPoolBuilder;
+        let pool = ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        for &(dx, dy) in &[(0, 0), (1, 0), (0, 1), (7, -5), (-13, 9), (300, -400)] {
+            let mut serial = vec![u32::MAX; (w * h) as usize];
+            let mut pooled = vec![u32::MAX; (w * h) as usize];
+            pan_shift(&src, &mut serial, w, h, dx, dy);
+            pan_shift_in(&src, &mut pooled, w, h, dx, dy, Some(&pool));
+            assert_eq!(pooled, serial, "(dx={dx}, dy={dy})");
         }
     }
 

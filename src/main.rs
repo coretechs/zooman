@@ -1536,16 +1536,46 @@ pub(crate) fn blit_nearest(src: &[u32], dst: &mut [u32], sw: u32, sh: u32, dw: u
         }
         return;
     }
-    // General case (fractional or downscale): column indices once
-    // (dw divisions) instead of one per pixel — the inner loop is then
-    // a pure gather.
-    let cols: Vec<u32> = (0..dw).map(|x| x * sw / dw).collect();
-    for dy in 0..dh as usize {
-        let sy = (dy * sh as usize) / dh as usize;
-        let row = &src[sy * sw as usize..];
-        let out = &mut dst[dy * dw as usize..];
-        for (px, &sxi) in out.iter_mut().zip(cols.iter()) {
-            *px = row[sxi as usize];
+    // General case (fractional or downscale): cache the destination-column
+    // -> source-column map on the stack when it fits (no per-presentation
+    // heap allocation), then gather one source row per destination row.
+    // Wider destinations fall back to mapping on the fly with the same
+    // exact floor(x*sw/dw) recurrence.
+    const COL_MAP_CAP: usize = 4096;
+    let sw_usize = sw as usize;
+    let rows = dh as usize;
+    let cols_n = dw as usize;
+    if cols_n <= COL_MAP_CAP {
+        let mut cols = [0u32; COL_MAP_CAP];
+        let map = &mut cols[..cols_n];
+        for (x, slot) in map.iter_mut().enumerate() {
+            *slot = ((x as u64 * u64::from(sw)) / u64::from(dw)) as u32;
+        }
+        for dy in 0..rows {
+            let sy = (dy * sh as usize) / rows;
+            let row = &src[sy * sw_usize..sy * sw_usize + sw_usize];
+            let out = &mut dst[dy * cols_n..dy * cols_n + cols_n];
+            for (px, &sxi) in out.iter_mut().zip(map.iter()) {
+                *px = row[sxi as usize];
+            }
+        }
+    } else {
+        let dw_u64 = u64::from(dw);
+        let sw_u64 = u64::from(sw);
+        for dy in 0..rows {
+            let sy = (dy * sh as usize) / rows;
+            let row = &src[sy * sw_usize..sy * sw_usize + sw_usize];
+            let out = &mut dst[dy * cols_n..dy * cols_n + cols_n];
+            let mut sx = 0usize;
+            let mut rem = 0u64;
+            for px in out.iter_mut() {
+                *px = row[sx];
+                rem += sw_u64;
+                while rem >= dw_u64 {
+                    rem -= dw_u64;
+                    sx += 1;
+                }
+            }
         }
     }
 }
@@ -2106,11 +2136,15 @@ mod app_tests {
     }
 
     /// Reference mapping: dst[y][x] = src[floor(y*sh/dh)][floor(x*sw/dw)].
+    /// Computed in u64 so large odd sizes cannot overflow the coordinate
+    /// product; the nearest mapping is exact floor ratio for every size.
     fn blit_reference(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u32> {
         (0..dh)
             .flat_map(|y| {
                 (0..dw).map(move |x| {
-                    src[((y * sh / dh) * sw + x * sw / dw) as usize]
+                    let sx = (u64::from(x) * u64::from(sw) / u64::from(dw)) as usize;
+                    let sy = (u64::from(y) * u64::from(sh) / u64::from(dh)) as usize;
+                    src[sy * sw as usize + sx]
                 })
             })
             .collect()
@@ -2118,14 +2152,63 @@ mod app_tests {
 
     #[test]
     fn blit_nearest_matches_reference() {
-        let (sw, sh) = (5u32, 3u32);
-        let src: Vec<u32> = (0..sw * sh).map(|i| i.wrapping_mul(2654435761)).collect();
-        // Integer upscales (fast path), mixed fractional, downscale, and
-        // same-size (memcpy) — every combination of branches.
-        for (dw, dh) in [(10u32, 6u32), (20, 3), (5, 6), (7, 3), (3, 3), (5, 3), (1280, 720)] {
-            let mut dst = vec![0u32; (dw * dh) as usize];
-            blit_nearest(&src, &mut dst, sw, sh, dw, dh);
-            assert_eq!(dst, blit_reference(&src, sw, sh, dw, dh), "mismatch at {}x{}", dw, dh);
+        // Small sources against every branch and fractional/odd aspect:
+        // integer upscales (fast path), mixed fractional, downscale, 1-pixel
+        // dimensions, same-size memcpy, and odd destination widths/heights.
+        let small_destinations = [
+            (1u32, 1u32),
+            (2, 2),
+            (3, 1),
+            (1, 5),
+            (7, 5),
+            (10, 6),
+            (13, 4),
+            (19, 11),
+            (31, 17),
+            (33, 21),
+            (64, 36),
+            (127, 73),
+            (191, 107),
+            (20, 3),
+            (5, 6),
+            (3, 3),
+            (5, 3),
+            // Wider than the stack map: exercises the on-the-fly fallback.
+            (4097, 3),
+        ];
+        for (sw, sh) in [(1u32, 1u32), (2, 3), (5, 3), (17, 13), (64, 33)] {
+            let src: Vec<u32> = (0..sw * sh).map(|i| i.wrapping_mul(2654435761)).collect();
+            for (dw, dh) in small_destinations {
+                let mut dst = vec![0u32; (dw * dh) as usize];
+                blit_nearest(&src, &mut dst, sw, sh, dw, dh);
+                assert_eq!(
+                    dst,
+                    blit_reference(&src, sw, sh, dw, dh),
+                    "mismatch {sw}x{sh} -> {dw}x{dh}"
+                );
+            }
+        }
+        // Real framebuffer sizes and odd aspect ratios, including the odd
+        // upscale (640x360 -> 1279x721) that takes the general path.
+        let large_destinations = [
+            (127u32, 73u32),
+            (639, 361),
+            (640, 360),
+            (641, 359),
+            (1279, 721),
+            (1280, 720),
+        ];
+        for (sw, sh) in [(320u32, 180u32), (640, 360), (1279, 721)] {
+            let src: Vec<u32> = (0..sw * sh).map(|i| i.wrapping_mul(2654435761)).collect();
+            for (dw, dh) in large_destinations {
+                let mut dst = vec![0u32; (dw * dh) as usize];
+                blit_nearest(&src, &mut dst, sw, sh, dw, dh);
+                assert_eq!(
+                    dst,
+                    blit_reference(&src, sw, sh, dw, dh),
+                    "mismatch {sw}x{sh} -> {dw}x{dh}"
+                );
+            }
         }
     }
 
