@@ -325,8 +325,8 @@ struct FrameReady;
 struct Job {
     view: View,
     /// Complex-plane units per pixel. Equals `view.scale` at full
-    /// resolution; scaled up by the resolution divisor while animating so
-    /// the reduced frame still covers the view's full extent.
+    /// resolution; scaled up while animating so the reduced frame still
+    /// covers the view's full extent in both axes (see [`moving_step`]).
     step: f64,
     width: u32,
     height: u32,
@@ -885,9 +885,14 @@ impl App {
             (w, h)
         };
         // The reduced buffer must cover the same complex-plane extent as the
-        // window, so each of its pixels stands for `d` window pixels' worth
-        // of plane (exactly: window width × scale, spread over `rw` pixels).
-        let step = self.view.scale * w as f64 / rw as f64;
+        // window in BOTH axes, so each of its pixels stands for `d` window
+        // pixels' worth of plane in the dominant axis. Taking the larger of
+        // the two per-axis steps guarantees neither axis is cropped when
+        // `rw`/`rh` don't divide `w`/`h` evenly (same coverage rule as
+        // `screenshot_step`); exact ties keep the old width-derived bits so
+        // full-res, exactly-divisible and width-dominant frames are
+        // unchanged.
+        let step = moving_step(self.view.scale, w, h, rw, rh);
         let budget_ms = if moving { MOVE_BUDGET_MS } else { SETTLE_BUDGET_MS };
         if self.job_in_flight {
             // One job at a time: don't pop a buffer or claim the presented
@@ -1601,6 +1606,27 @@ fn key_zoom_factor(key: &str) -> Option<f64> {
     }
 }
 
+/// Complex-plane units per moving-frame pixel: the reduced buffer must cover
+/// the window's full extent in both axes (the same coverage rule as
+/// [`screenshot_step`]), so use the larger of the width- and height-derived
+/// steps. The width/height ratio comparison is overflow-safe exact integer
+/// arithmetic. Width-dominant frames and exact ratio ties — full-res
+/// (`rw=w, rh=h`) and exactly-divisible divisors — take the width branch
+/// (`scale * w / rw`), preserving their pre-existing step bits bit-for-bit;
+/// the height branch is only reached for previously-cropped height-dominant
+/// non-divisible buffers and uses `scale * h / rh` (same op order as
+/// `screenshot_step`'s height branch).
+fn moving_step(scale: f64, win_w: u32, win_h: u32, rw: u32, rh: u32) -> f64 {
+    let by_width = scale * win_w as f64 / rw as f64;
+    let width_dominant =
+        u64::from(win_w) * u64::from(rh) >= u64::from(win_h) * u64::from(rw);
+    if width_dominant {
+        by_width
+    } else {
+        scale * win_h as f64 / rh as f64
+    }
+}
+
 /// Complex-plane units per screenshot pixel. The image covers at least the
 /// window's extent in both directions, centred on the view: a window with a
 /// wider aspect than the image's maps its width onto the image's width, a
@@ -1992,7 +2018,7 @@ mod sim_tests {
             view.zoom_at(1.0 / ZOOM_STEP, 900.0, 200.0, w, h);
         }
         let (rw, rh) = (w / 2, h / 2);
-        let step = view.scale * w as f64 / rw as f64;
+        let step = moving_step(view.scale, w, h, rw, rh);
         // The two renders must see one palette (see the centre-crop test).
         let _lock = crate::shade::FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut full = vec![0u32; (w * h) as usize];
@@ -2054,7 +2080,7 @@ mod sim_tests {
                 } else {
                     (w, h)
                 };
-                let step = view.scale * w as f64 / rw as f64;
+                let step = moving_step(view.scale, w, h, rw, rh);
                 last = Some((view.clone(), step, rw, rh));
             }
             assert!(frames < 500);
@@ -2475,7 +2501,6 @@ mod app_tests {
     /// 10/3 * scale < 4 * scale`, cropping the bottom of the window. The
     /// step must be `scale * max(w/rw, h/rh)`, like `screenshot_step`.
     #[test]
-    #[ignore = "P2.8 bug: dispatch_job derives the reduced step from width only; 5x4 d=2 crops vertically"]
     fn odd_reduced_moving_job_covers_full_extent() {
         let mut app = App::default();
         let (job_tx, job_rx) = mpsc::channel();
@@ -2489,9 +2514,10 @@ mod app_tests {
 
         let scale = app.view.scale;
         let want_step = scale * (5.0f64 / 3.0).max(4.0f64 / 2.0);
+        let tol = want_step * 4.0 * f64::EPSILON;
         assert!(
-            (job.step - want_step).abs() <= want_step * 1e-12,
-            "width-only step {} differs from max-extent step {}",
+            (job.step - want_step).abs() <= tol,
+            "step {} differs from max-extent step {}",
             job.step,
             want_step
         );
@@ -2506,6 +2532,20 @@ mod app_tests {
             "reduced frame covers {:.6e} vertically, needs {:.6e} (cropped)",
             job.step * job.height as f64,
             scale * 4.0
+        );
+        // No vertical crop: the reduced top sample reaches the window top,
+        // and its nominal bottom edge reaches the window bottom.
+        let top_reduced = job.height as f64 * 0.5 * job.step;
+        let bottom_reduced = -top_reduced;
+        let top_window = 4.0 * 0.5 * scale;
+        assert!(
+            top_reduced >= top_window - tol,
+            "reduced top {top_reduced:.6e} below window top {top_window:.6e}"
+        );
+        assert!(
+            bottom_reduced <= -top_window + tol,
+            "reduced bottom {bottom_reduced:.6e} above window bottom {:.6e}",
+            -top_window
         );
     }
 
@@ -2529,6 +2569,204 @@ mod app_tests {
             assert!((job.step - want).abs() <= want * 1e-12);
             assert!(job.step * job.width as f64 >= scale * w as f64);
             assert!(job.step * job.height as f64 >= scale * h as f64);
+        }
+    }
+
+    /// P2.8 geometry matrix across odd/non-divisible, width- and
+    /// height-dominant, tall, realistic-desktop, divisible and full-res sizes.
+    /// Checks the max-extent rule and both-axis coverage for zoom animation
+    /// and drag motion; width-dominant/tied cases (full-res, exact-divisible,
+    /// 7x5, 1279x721) must keep the old width-derived step bits exactly, while
+    /// height-dominant cases are exactly the ones the old width-only rule
+    /// cropped vertically.
+    #[test]
+    fn moving_step_geometry_covers_both_axes_and_preserves_unchanged_cases() {
+        let scale = View::default().scale;
+        let dispatch = |w: u32, h: u32, d: u32, drag: bool| -> Job {
+            let mut app = App::default();
+            let (job_tx, job_rx) = mpsc::channel();
+            app.tx = Some(job_tx);
+            app.size = PhysicalSize::new(w, h);
+            app.moving_div = d;
+            if drag {
+                app.drag_last = Some(PhysicalPosition::new(0.0, 0.0));
+            } else {
+                app.animating = true;
+            }
+            app.dispatch_job();
+            job_rx.recv().expect("a moving job")
+        };
+        let cases = [
+            (5u32, 4u32, 2u32),   // height-dominant, cropped by width-only rule
+            (5, 4, 4),            // height-dominant, ceil -> 2x1
+            (7, 5, 2),            // width-dominant, unchanged
+            (63, 48, 2),          // height-dominant realistic odd width
+            (1279, 720, 2),       // height-dominant, one row short before fix
+            (1279, 721, 2),       // width-dominant odd width/height
+            (721, 1279, 2),       // tall height-dominant
+            (1280, 720, 2),       // exactly divisible
+            (1279, 721, 1),       // full-res
+        ];
+        for &(w, h, d) in &cases {
+            let rw = w.div_ceil(d);
+            let rh = h.div_ceil(d);
+            let anim = dispatch(w, h, d, false);
+            let drag = dispatch(w, h, d, true);
+            for job in [&anim, &drag] {
+                assert_eq!((job.width, job.height), (rw, rh), "{w}x{h} d={d}");
+                let want = scale * (w as f64 / rw as f64).max(h as f64 / rh as f64);
+                let tol = want * 4.0 * f64::EPSILON;
+                assert!(
+                    (job.step - want).abs() <= tol,
+                    "{w}x{h} d={d}: step {} != max-extent {}",
+                    job.step,
+                    want
+                );
+                assert!(job.step * rw as f64 >= scale * w as f64 - tol);
+                assert!(job.step * rh as f64 >= scale * h as f64 - tol);
+                let top_reduced = rh as f64 * 0.5 * job.step;
+                let top_window = h as f64 * 0.5 * scale;
+                assert!(top_reduced >= top_window - tol, "{w}x{h} d={d}: top cropped");
+                assert!(-top_reduced <= -top_window + tol, "{w}x{h} d={d}: bottom cropped");
+
+                let old_width_step = scale * w as f64 / rw as f64;
+                let width_dominant =
+                    u64::from(w) * u64::from(rh) >= u64::from(h) * u64::from(rw);
+                if width_dominant {
+                    assert_eq!(
+                        job.step.to_bits(),
+                        old_width_step.to_bits(),
+                        "{w}x{h} d={d}: previously-covering frame changed step bits"
+                    );
+                } else {
+                    assert_eq!(
+                        job.step.to_bits(),
+                        (scale * h as f64 / rh as f64).to_bits(),
+                        "{w}x{h} d={d}: height branch mismatch"
+                    );
+                    assert!(
+                        old_width_step * (rh as f64) < scale * h as f64 - tol,
+                        "{w}x{h} d={d}: old width-only step unexpectedly covered height"
+                    );
+                }
+            }
+            assert_eq!(
+                (anim.step.to_bits(), anim.width, anim.height),
+                (drag.step.to_bits(), drag.width, drag.height),
+                "{w}x{h} d={d}: drag and zoom moving geometry diverged"
+            );
+        }
+    }
+
+    /// P2.8 framing/correspondence check on odd reduced frames: the job's
+    /// pixels equal `render_extents` at its declared geometry, the nearest-
+    /// neighbour upscale follows the exact floor mapping, every displayed
+    /// window sample maps to a reduced sample within one reduced step, the
+    /// top/bottom window extent is bracketed (no vertical crop), and for
+    /// height-dominant odd-width frames with integer ratio 2 the reduced
+    /// sample grid matches a full-res frame panned half a pixel horizontally
+    /// at (2x-1, 2y).
+    #[test]
+    fn odd_reduced_frame_framing_matches_full_res_and_upscale_blit() {
+        let _lock = crate::shade::FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _globals = AppTestGlobals;
+        let pool = build_pool(2);
+        let mut orbit = ReferenceOrbitN::new();
+        let chan_diff = |a: u32, b: u32| {
+            (a >> 16 & 0xFF)
+                .abs_diff(b >> 16 & 0xFF)
+                .max((a >> 8 & 0xFF).abs_diff(b >> 8 & 0xFF))
+                .max((a & 0xFF).abs_diff(b & 0xFF))
+        };
+        for &(w, h, d) in &[(5u32, 4u32, 2u32), (7, 5, 2), (63, 48, 2)] {
+            let mut app = App::default();
+            let (job_tx, job_rx) = mpsc::channel();
+            app.tx = Some(job_tx);
+            app.size = PhysicalSize::new(w, h);
+            app.moving_div = d;
+            app.animating = true;
+            app.dispatch_job();
+            let job = job_rx.recv().expect("a reduced moving job");
+            let (view, step, rw, rh) = (job.view.clone(), job.step, job.width, job.height);
+            assert_eq!((rw, rh), (w.div_ceil(d), h.div_ceil(d)));
+            let frame = frame_from_job(job, &pool, &mut orbit);
+
+            let mut expected = vec![0u32; (rw * rh) as usize];
+            shade::render_extents(&view, step, rw, rh, &mut expected);
+            assert_eq!(frame.buf, expected, "{w}x{h} d={d}: job geometry/render mismatch");
+
+            let mut shown = vec![0u32; (w * h) as usize];
+            blit_nearest(&frame.buf, &mut shown, rw, rh, w, h);
+            assert_eq!(
+                shown,
+                blit_reference(&frame.buf, rw, rh, w, h),
+                "{w}x{h} d={d}: upscale blit mapping"
+            );
+
+            let scale = view.scale;
+            let tol = step * 8.0 * f64::EPSILON;
+            let top_reduced = rh as f64 * 0.5 * step;
+            let top_window = h as f64 * 0.5 * scale;
+            assert!(top_reduced >= top_window - tol, "{w}x{h} d={d}: top crop");
+            assert!(-top_reduced <= -top_window + tol, "{w}x{h} d={d}: bottom crop");
+
+            for wy in 0..h {
+                let sy = ((u64::from(wy) * u64::from(rh)) / u64::from(h)) as u32;
+                let y_window = (h as f64 * 0.5 - wy as f64) * scale;
+                let y_reduced = (rh as f64 * 0.5 - sy as f64) * step;
+                assert!(
+                    (y_reduced - y_window).abs() <= step + tol,
+                    "{w}x{h} d={d}: row {wy} maps {sy} outside one reduced step"
+                );
+                if wy == 0 {
+                    assert_eq!(sy, 0, "{w}x{h} d={d}: top maps to first reduced row");
+                }
+                if wy == h - 1 {
+                    assert_eq!(sy, rh - 1, "{w}x{h} d={d}: bottom maps to last row");
+                }
+                for wx in 0..w {
+                    let sx = ((u64::from(wx) * u64::from(rw)) / u64::from(w)) as u32;
+                    let x_window = (wx as f64 - w as f64 * 0.5) * scale;
+                    let x_reduced = (sx as f64 - rw as f64 * 0.5) * step;
+                    assert!(
+                        (x_reduced - x_window).abs() <= step + tol,
+                        "{w}x{h} d={d}: pixel ({wx},{wy}) maps {sx} outside one reduced step"
+                    );
+                }
+            }
+
+            // Height-dominant odd-width d=2 frames: ratio 2 (h even, w odd),
+            // so panning the full-res view by +0.5 window pixels puts its
+            // sample grid exactly on the reduced samples at (2x-1, 2y).
+            if d == 2 && h % 2 == 0 && w % 2 == 1 {
+                let mut full = vec![0u32; (w * h) as usize];
+                let mut panned = vec![0u32; (w * h) as usize];
+                let mut panned_view = view.clone();
+                panned_view.pan(0.5, 0.0);
+                shade::render_extents(&view, scale, w, h, &mut full);
+                shade::render_extents(&panned_view, panned_view.scale, w, h, &mut panned);
+                let mut near = 0usize;
+                let mut total = 0usize;
+                for y in 0..rh as usize {
+                    for x in 1..rw as usize {
+                        let p = frame.buf[y * rw as usize + x];
+                        let q = panned[(2 * y) * w as usize + (2 * x - 1)];
+                        total += 1;
+                        if chan_diff(p, q) <= 2 {
+                            near += 1;
+                        }
+                    }
+                }
+                let frac = near as f64 / total as f64;
+                assert!(
+                    frac > 0.999,
+                    "{w}x{h} d={d}: reduced samples matched panned full-res on only {:.3}%",
+                    frac * 100.0
+                );
+                // Full-res still spans the window (its odd rows are simply
+                // absent from the reduced sample grid); sanity-check it drew.
+                assert!(full.iter().any(|&p| p != 0));
+            }
         }
     }
 
