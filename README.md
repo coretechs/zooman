@@ -117,8 +117,10 @@ frames in parallel with `rayon`.
   full iteration budget.
 
 - **Fast shading.** On x86-64, an AVX2 group loop shades 8 pixels per
-  iteration with escape compaction; other CPUs and architectures use a
-  verified scalar path with the same accuracy checks. The main cardioid
+  iteration with escape compaction. On 64-bit ARM (including Apple
+  Silicon), a NEON loop keeps 8 pixels in flight and refills each lane as
+  its pixel finishes. Other CPUs use a verified scalar path. All three
+  make the same accuracy checks. The main cardioid
   and period-2 bulb are recognised with closed-form formulas before any
   iteration, and the iteration budget grows with zoom depth so boundary
   detail stays resolvable the closer you look.
@@ -141,7 +143,7 @@ src/fxn.rs         arbitrary-precision fixed-point arithmetic
 src/orbit.rs       reference orbit with cycle truncation
 src/shade.rs       scalar perturbed/direct shading
 src/simd.rs        AVX2 group loop with escape compaction
-src/simd_neon.rs   aarch64 slot (verified scalar path)
+src/simd_neon.rs   NEON pixel loop for aarch64
 src/view.rs        view model, zoom anchoring, iteration budget
 src/palette.rs     zoom-dependent cosine-gradient palettes
 src/main.rs        winit app, softbuffer, controls, drag blit

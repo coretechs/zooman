@@ -1154,6 +1154,7 @@ fn render_impl(
     // Frame-invariant AVX2 constants (palette inverse, retire configuration,
     // seed vectors, error coefficients) are built once per render; the row
     // kernel then only builds its row constants per row.
+    #[cfg(not(target_arch = "aarch64"))]
     let group_consts = if groups {
         Some(unsafe { crate::simd::group_consts(&frame, &palette) })
     } else {
@@ -1205,6 +1206,17 @@ fn render_impl(
                         }
                     } else {
                         let mut col = c0;
+                        #[cfg(target_arch = "aarch64")]
+                        if groups {
+                            let interior = |col: usize| {
+                                preclassify && in_interior(cx0 + (col as f64 - half_w) * step, cy0 + dy)
+                            };
+                            counts = crate::simd_neon::shade_row(
+                                &frame, line, c0..c1, yoff_px, interior, &palette,
+                            );
+                            col = c1;
+                        }
+                        #[cfg(not(target_arch = "aarch64"))]
                         if groups {
                             let consts = group_consts.as_ref().expect("groups implies consts");
                             let (end, group_counts) = unsafe {
@@ -2333,7 +2345,7 @@ fn setup_seed(
 /// must stay within ~8 LUT slots (under 2/255 per channel even under full
 /// adaptive stretch). `None` when it cannot be trusted.
 #[inline]
-fn trusted_escape_color(palette: &Palette, iter: u32, m: f64, zabs: f64, ez: f64) -> Option<u32> {
+pub(crate) fn trusted_escape_color(palette: &Palette, iter: u32, m: f64, zabs: f64, ez: f64) -> Option<u32> {
     let zc = ez + 2.0 * f64::EPSILON * zabs;
     let allowed = (8.0 / palette.inv()) * zabs * std::f64::consts::LN_2 * zabs.ln();
     (zc <= allowed).then(|| palette.color(smooth_count(iter, m)))

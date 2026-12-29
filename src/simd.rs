@@ -34,19 +34,20 @@
 //! ~1 ulp per step — the same tolerance the parity tests allow.
 //!
 //! Step 8 adds the ISA dispatch ([`groups_available`] / [`shade_group`]):
-//! this AVX2 loop on x86_64, the NEON loop ([`crate::simd_neon`]) on
-//! aarch64, and the scalar fallback elsewhere.
+//! this AVX2 loop on x86_64 and the scalar fallback elsewhere. On aarch64
+//! the render path runs whole rows through [`crate::simd_neon`] instead.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+#[cfg(not(target_arch = "aarch64"))]
 use crate::palette::Palette;
 #[cfg(target_arch = "x86_64")]
 use crate::shade::Outcome;
 // The x86 group loop and its tail helpers; the aarch64 twins live in
 // `simd_neon` and use their own copies of these.
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
 use crate::orbit::PERIOD_TOL2;
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
 use crate::shade::smooth_count;
 
 /// Lane-iterations the group loop has executed since the last read —
@@ -64,6 +65,15 @@ pub(crate) static LANE_ITERS: AtomicU64 = AtomicU64::new(0);
 static LANE_ITERS_ON: AtomicBool = AtomicBool::new(false);
 #[cfg(all(test, target_arch = "x86_64"))]
 pub(crate) static TRIPS: AtomicU64 = AtomicU64::new(0);
+
+/// Add one row of the NEON loop to the counters, when counting is on.
+#[cfg(all(test, target_arch = "aarch64"))]
+pub(crate) fn count_lane_iters(lane_iters: u64, trips: u64) {
+    if LANE_ITERS_ON.load(Ordering::Relaxed) {
+        LANE_ITERS.fetch_add(lane_iters, Ordering::Relaxed);
+        GROUP_ITERS.fetch_add(trips, Ordering::Relaxed);
+    }
+}
 
 /// Enable/disable lane-iteration counting (tests / benchmarks).
 #[cfg(test)]
@@ -365,7 +375,7 @@ pub(crate) struct GroupConsts {
     seed_c2_v: std::arch::x86_64::__m256d,
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
 pub(crate) struct GroupConsts;
 
 /// Build the frame-invariant SIMD constants once per render. Everything here
@@ -428,7 +438,7 @@ pub(crate) unsafe fn group_consts(
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
 pub(crate) unsafe fn group_consts(
     _ctx: &crate::shade::FrameCtx<'_>,
     _palette: &Palette,
@@ -1104,7 +1114,8 @@ pub(crate) unsafe fn shade_group_avx2(
 /// Render all complete 8-pixel groups on one row, returning the first
 /// unhandled column and the outcome counts. The AVX2 kernel builds the
 /// frame-invariant constants once per render ([`group_consts`]) and the row
-/// constants once here, instead of per group.
+/// constants once here, instead of per group. On aarch64 the render path
+/// runs whole rows through [`crate::simd_neon::shade_row`] instead.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
@@ -1159,7 +1170,7 @@ pub(crate) unsafe fn shade_row_groups(
 
 /// Scalar fallback with the same row-group contract (non-AVX2 targets never
 /// reach it in normal operation because `groups_available()` is false).
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn shade_row_groups(
     ctx: &crate::shade::FrameCtx<'_>,
