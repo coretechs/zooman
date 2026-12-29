@@ -19,6 +19,7 @@
 use std::arch::aarch64::*;
 use std::array::from_fn;
 use std::ops::Range;
+use std::sync::atomic::Ordering;
 
 use crate::orbit::PERIOD_TOL2;
 use crate::palette::Palette;
@@ -266,7 +267,6 @@ unsafe fn shade_row_neon(
         else {
             break;
         };
-        #[cfg(test)]
         let from = tick;
 
         let active_lanes = lanes.active;
@@ -481,6 +481,12 @@ unsafe fn shade_row_neon(
         store(&mut lanes.err, &err);
         lanes.k = k;
         lanes.sample_cd = sample_cd;
+        if let Some(diag) = ctx.diag {
+            let stepped = (tick - from) as u64;
+            let active_n = lanes.col.iter().flatten().count() as u64;
+            diag.lane_iters.fetch_add(active_n * stepped, Ordering::Relaxed);
+            diag.group_trips.fetch_add(stepped, Ordering::Relaxed);
+        }
         #[cfg(test)]
         {
             lane_iters += lanes.col.iter().flatten().count() as u64 * (tick - from) as u64;
