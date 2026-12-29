@@ -72,8 +72,8 @@ The window title shows the current zoom multiplier and depth in decades.
 
 ## Resuming a view
 
-Quitting (`Q`, `Esc` or closing the window) writes the current location
-to `zooman-last-view.txt` in your home directory. Start the next session back at that spot
+Quitting (`Q`, `Esc`, closing the window or the macOS Quit menu) writes the
+current location to `zooman-last-view.txt` in your home directory. Start the next session back at that spot
 with:
 
 ```sh

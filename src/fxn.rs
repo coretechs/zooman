@@ -272,6 +272,13 @@ impl FxN {
         self.add(&neg)
     }
 
+    /// `|self| < |o|`, exactly, on the finer of the two grids.
+    pub fn abs_lt(&self, o: &FxN) -> bool {
+        let frac = self.frac.max(o.frac);
+        let (a, b) = (self.aligned(frac), o.aligned(frac));
+        cmp_mag(&a.mag[..a.len], &b.mag[..b.len]) == Ordering::Less
+    }
+
     pub fn flip(&self) -> FxN {
         FxN { mag: self.mag, len: self.len, neg: !self.neg, frac: self.frac }
     }
@@ -713,6 +720,14 @@ mod tests {
         // And the extra resolution is real.
         let d = a.sub(&fxn(-0.743_643_887_037_151, 500));
         assert!(d.is_zero());
+    }
+
+    #[test]
+    fn abs_lt_compares_magnitudes_across_grids() {
+        assert!(fxn(-0.25, 64).abs_lt(&fxn(0.5, 200)));
+        assert!(!fxn(0.5, 200).abs_lt(&fxn(-0.25, 64)));
+        assert!(!fxn(0.5, 64).abs_lt(&fxn(-0.5, 200)), "equal magnitudes");
+        assert!(fxn(0.0, 64).abs_lt(&fxn(5e-324, 1184)), "the smallest f64 is above zero");
     }
 
     #[test]

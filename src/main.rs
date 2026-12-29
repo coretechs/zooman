@@ -55,13 +55,13 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use winit::{
     application::ApplicationHandler,
     dpi::{PhysicalPosition, PhysicalSize},
     event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
-    event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     keyboard::{KeyCode, Key, NamedKey, PhysicalKey},
     window::{Window, WindowAttributes, WindowId},
 };
@@ -161,6 +161,11 @@ fn last_view_file() -> PathBuf {
 /// How fast the displayed view eases toward the target (exponential, per
 /// second); a single zoom settles in roughly a third of a second.
 const ANIM_RATE: f64 = 15.0;
+/// The shortest time between two animation steps (120 per second). winit
+/// doesn't tie `request_redraw` to the display's refresh on every platform —
+/// on macOS a redraw requested from `RedrawRequested` comes straight back —
+/// so the app paces its own steps (see [`App::next_step`]).
+const STEP_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 120);
 /// Moving frames render at 1/MOVE_DIV resolution until the worker's timing
 /// has told us better (see `moving_div`); the result is upscaled, then
 /// snapped sharp once it settles.
@@ -177,12 +182,11 @@ const SETTLE_BUDGET_MS: f64 = 16.0;
 /// runs (A) — its period. Slow enough to read as a shimmer of the whole
 /// image rather than a race through the spectrum.
 const CYCLE_PERIOD_S: f64 = 16.0;
-/// The color cycle's dispatch rate. The phase advances on every pump by
-/// wall-clock dt (4096 slots per CYCLE_PERIOD_S = 256 slots/s), so a
-/// display-rate pump renders the ramp's intermediate phases invisibly —
-/// the cycle dispatches at this rate instead: ~17 LUT slots per frame at
-/// 15 Hz, still a smooth shimmer, at a quarter of the display rate's CPU.
-const CYCLE_DISPATCH_HZ: f64 = 15.0;
+/// The time between the color cycle's frames (15 per second). The phase
+/// advances by wall-clock dt (4096 slots per CYCLE_PERIOD_S = 256 slots/s),
+/// so this is ~17 LUT slots per frame: still a smooth shimmer, at a fraction
+/// of the display rate's CPU.
+const CYCLE_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 15);
 
 /// Depths at or above which the drag blit is disabled. Below it a pan is a
 /// pure translation of the previous frame and the blit matches a full render
@@ -197,7 +201,7 @@ const BLIT_MAX_DEPTH: f64 = 10.0;
 /// `--dump` gives up after this long rather than spinning forever when the
 /// window never presents or can't be read back, and after this many
 /// consecutive failed attempts once a frame is due.
-const DUMP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const DUMP_TIMEOUT: Duration = Duration::from_secs(10);
 const DUMP_MAX_ATTEMPTS: u32 = 10;
 
 /// The hand-off text for a view. Two lines: a human-readable one (the f64
@@ -268,6 +272,39 @@ fn parse_handoff(text: &str) -> Option<View> {
 /// positive, down to the smallest zoom level there is.
 fn usable_scale(scale: f64) -> bool {
     scale.is_finite() && scale >= crate::view::MIN_SCALE
+}
+
+/// Move `view` one animation step of `dt` seconds toward `target`, and return
+/// true once it is close enough to snap there. Scale interpolates
+/// geometrically; the centre follows the anchor-preserving trajectory by
+/// easing with the fraction of the *scale* gap this step covers, which keeps
+/// the complex point under the cursor pinned on screen.
+fn ease_step(view: &mut View, target: &View, dt: f64) -> bool {
+    let k = 1.0 - (-ANIM_RATE * dt).exp();
+    let ratio = target.scale / view.scale;
+    let s0 = view.scale;
+    view.scale = s0 * ratio.powf(k);
+    if view.scale == s0 {
+        // Near the smallest f64 a step can round back to where it started.
+        view.scale = target.scale;
+    }
+    // Centre fraction for this step: how far along the total scale gap
+    // (view → target) the geometric ease landed. Zooming with the centre
+    // pinned to the cursor moves it linearly in scale, so easing the
+    // centre by the same fraction keeps that pin exact. Pan-only moves
+    // leave the scales exactly equal — fall back to the ease fraction.
+    let denom = target.scale - s0;
+    let f = if denom.abs() > 1e-12 * s0 { (view.scale - s0) / denom } else { k };
+    view.center_re = view.center_re.add(&target.center_re.sub(&view.center_re).mul_f64(f));
+    view.center_im = view.center_im.add(&target.center_im.sub(&view.center_im).mul_f64(f));
+    // The remaining distance is compared in fixed point: squared as f64s, both
+    // sides underflow to zero below a scale of ~1e-161 and never settle.
+    let close = |gap: crate::fxn::FxN| {
+        gap.mul_f64(4.0).abs_lt(&crate::fxn::FxN::from_f64(view.scale, gap.frac))
+    };
+    ratio.ln().abs() < 2e-3
+        && close(target.center_re.sub(&view.center_re))
+        && close(target.center_im.sub(&view.center_im))
 }
 
 /// How close the centre displacement of a candidate drag-blit job must be
@@ -363,6 +400,9 @@ struct App {
     target: View,
     animating: bool,
     last_tick: Option<Instant>,
+    /// When the last redraw ran, which paces the next animation step (see
+    /// [`App::next_step`]).
+    last_step: Option<Instant>,
     // The window is leaked (lives for the whole process) so that the
     // softbuffer `Context`/`Surface` — which are generic over the window
     // handle type — can be stored without lifetime acrobatics.
@@ -375,8 +415,8 @@ struct App {
     /// Last cursor position while the left button is held (drag-panning);
     /// `None` when no drag is in progress.
     drag_last: Option<PhysicalPosition<f64>>,
-    /// The color cycle runs (A toggles): the ramp phase advances on the
-    /// display-rate pump by wall-clock dt.
+    /// The color cycle runs (A toggles): the ramp phase advances by
+    /// wall-clock dt.
     cycling: bool,
     /// The cycle phase (LUT slots) advanced so far, published to the render
     /// worker through [`palette::set_cycle_phase`] each step. It persists
@@ -586,11 +626,23 @@ impl App {
         }
     }
 
-    /// Start (or extend) the glide toward `target`.
+    /// Start (or extend) the glide toward `target`. `about_to_wait` runs the
+    /// steps, so a burst of input can't step faster than [`STEP_INTERVAL`].
     fn begin_move(&mut self) {
-        self.animating = true;
-        self.last_tick = None;
-        self.redraw();
+        if !self.animating {
+            self.animating = true;
+            self.last_tick = None;
+        }
+    }
+
+    /// When the next redraw is due: [`STEP_INTERVAL`] after the last one while
+    /// the view moves, [`CYCLE_INTERVAL`] after the last cycle frame while the
+    /// colors cycle, whichever comes first. `None` when nothing is moving.
+    fn next_step(&self, now: Instant) -> Option<Instant> {
+        let step = self.animating.then(|| self.last_step.map_or(now, |t| t + STEP_INTERVAL));
+        let cycle =
+            self.cycling.then(|| self.cycle_dispatched_at.map_or(now, |t| t + CYCLE_INTERVAL));
+        [step, cycle].into_iter().flatten().min()
     }
 
     /// Zoom the target by `factor`, keeping the complex point under screen
@@ -729,11 +781,8 @@ impl App {
         self.begin_move();
     }
 
-    /// Ease the displayed view toward the target; snap and stop when close.
-    /// Scale interpolates geometrically; the centre follows the anchor-
-    /// preserving trajectory by easing with the fraction of the *scale* gap
-    /// this frame covers, which keeps the complex point under the cursor
-    /// pinned on screen. Returns true if the view settled this frame.
+    /// Ease the displayed view toward the target (see [`ease_step`]); snap and
+    /// stop when close. Returns true if the view settled this frame.
     fn step_animation(&mut self) -> bool {
         if !self.animating {
             return false;
@@ -743,33 +792,7 @@ impl App {
             .last_tick
             .map_or(1.0 / 60.0, |t| now.saturating_duration_since(t).as_secs_f64().min(0.1));
         self.last_tick = Some(now);
-        let k = 1.0 - (-ANIM_RATE * dt).exp();
-        let ratio = self.target.scale / self.view.scale;
-        let s0 = self.view.scale;
-        self.view.scale = s0 * ratio.powf(k);
-        // Centre fraction for this frame: how far along the total scale gap
-        // (view → target) the geometric ease landed. Zooming with the centre
-        // pinned to the cursor moves it linearly in scale, so easing the
-        // centre by the same fraction keeps that pin exact. Pan-only moves
-        // leave the scales exactly equal — fall back to the ease fraction.
-        let denom = self.target.scale - s0;
-        let f = if denom.abs() > 1e-12 * s0 {
-            (self.view.scale - s0) / denom
-        } else {
-            k
-        };
-        self.view.center_re = self
-            .view
-            .center_re
-            .add(&self.target.center_re.sub(&self.view.center_re).mul_f64(f));
-        self.view.center_im = self
-            .view
-            .center_im
-            .add(&self.target.center_im.sub(&self.view.center_im).mul_f64(f));
-        let dr = self.target.center_re.sub(&self.view.center_re).to_f64();
-        let di = self.target.center_im.sub(&self.view.center_im).to_f64();
-        let settled =
-            ratio.ln().abs() < 2e-3 && dr * dr + di * di < (0.25 * self.view.scale).powi(2);
+        let settled = ease_step(&mut self.view, &self.target, dt);
         if settled {
             self.view = self.target.clone();
             self.animating = false;
@@ -796,8 +819,9 @@ impl App {
     /// clearly misses the budget (> 1.4×), refine only when the smaller one
     /// fits comfortably (≤ 0.7×) — so a borderline view parks on one
     /// divisor instead of alternating between sharp and soft frames
-    /// mid-zoom. `render_ms_ema` is normalised to full resolution, so
-    /// `ema / d` estimates the frame time at divisor `d`.
+    /// mid-zoom. `render_ms_ema` is normalised to full resolution and a
+    /// divisor shrinks both dimensions, so `ema / d²` estimates the frame
+    /// time at divisor `d`.
     fn update_moving_div(&mut self) {
         let Some(e) = self.render_ms_ema else {
             return; // nothing measured yet: keep the current divisor
@@ -805,10 +829,11 @@ impl App {
         if self.moving_div == 0 {
             self.moving_div = MOVE_DIV;
         }
-        while self.moving_div < 4 && e / self.moving_div as f64 > MOVE_BUDGET_MS * 1.4 {
+        let frame_ms = |d: u32| e / (d * d) as f64;
+        while self.moving_div < 4 && frame_ms(self.moving_div) > MOVE_BUDGET_MS * 1.4 {
             self.moving_div *= 2;
         }
-        while self.moving_div > 1 && e / (self.moving_div / 2) as f64 <= MOVE_BUDGET_MS * 0.7 {
+        while self.moving_div > 1 && frame_ms(self.moving_div / 2) <= MOVE_BUDGET_MS * 0.7 {
             self.moving_div /= 2;
         }
     }
@@ -1067,8 +1092,28 @@ impl ApplicationHandler<FrameReady> for App {
     /// The render worker finished a frame.
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: FrameReady) {
         self.present_ready();
-        if self.animating {
-            self.redraw();
+    }
+
+    /// Schedule the next animation or color-cycle step, or sleep until the
+    /// next event when nothing is moving.
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        event_loop.set_control_flow(match self.next_step(now) {
+            Some(due) if due > now => ControlFlow::WaitUntil(due),
+            Some(_) => {
+                self.redraw();
+                ControlFlow::Wait
+            }
+            None => ControlFlow::Wait,
+        });
+    }
+
+    /// Every normal way out ends here, including the macOS app menu's Quit
+    /// (Cmd+Q), which never sends `CloseRequested`. A `--dump` run leaves the
+    /// saved view alone.
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        if self.dump_since.is_none() {
+            self.save_last_view();
         }
     }
 
@@ -1079,10 +1124,7 @@ impl ApplicationHandler<FrameReady> for App {
         event: WindowEvent,
     ) {
         match event {
-            WindowEvent::CloseRequested => {
-                self.save_last_view();
-                event_loop.exit();
-            }
+            WindowEvent::CloseRequested => event_loop.exit(),
 
             WindowEvent::Resized(size) => {
                 self.resize_surface(size);
@@ -1157,10 +1199,7 @@ impl ApplicationHandler<FrameReady> for App {
                     return;
                 }
                 match &event.logical_key {
-                    Key::Named(NamedKey::Escape) => {
-                        self.save_last_view();
-                        event_loop.exit();
-                    }
+                    Key::Named(NamedKey::Escape) => event_loop.exit(),
                     Key::Named(NamedKey::ArrowLeft) => self.pan_target(-PAN_PX, 0.0),
                     Key::Named(NamedKey::ArrowRight) => self.pan_target(PAN_PX, 0.0),
                     Key::Named(NamedKey::ArrowUp) => self.pan_target(0.0, -PAN_PX),
@@ -1197,10 +1236,9 @@ impl ApplicationHandler<FrameReady> for App {
                     }
                     Key::Character(c) if c.eq_ignore_ascii_case("a") => {
                         // Toggle the color cycle: the ramp phase advances by
-                        // wall-clock dt on the display-rate pump, one full
-                        // trip per CYCLE_PERIOD_S, freezing wherever the
-                        // toggle stops it. The first dispatch goes out right
-                        // away (the pump takes over from there); a cycling
+                        // wall-clock dt, one full trip per CYCLE_PERIOD_S,
+                        // freezing wherever the toggle stops it. The first dispatch goes out right
+                        // away (`about_to_wait` paces the rest); a cycling
                         // job is never a drag blit (see `dispatch_job`).
                         self.cycling = !self.cycling;
                         self.cycle_last = Some(Instant::now());
@@ -1208,25 +1246,21 @@ impl ApplicationHandler<FrameReady> for App {
                         self.dispatch_job();
                         self.redraw();
                     }
-                    Key::Character(c) if c.eq_ignore_ascii_case("q") => {
-                        self.save_last_view();
-                        event_loop.exit();
-                    }
+                    Key::Character(c) if c.eq_ignore_ascii_case("q") => event_loop.exit(),
                     Key::Character(c) if c.eq_ignore_ascii_case("s") => self.prompt_screenshot(),
                     _ => {}
                 }
             }
 
             WindowEvent::RedrawRequested => {
+                self.last_step = Some(Instant::now());
                 let settled = self.step_animation();
-                // The color cycle advances on the same display-rate pump,
-                // by wall-clock dt so it runs at the same speed whatever
-                // the frame cost is. It never sets `animating` — the view
-                // doesn't move — so a running cycle doesn't drag the
-                // moving-divisor machinery in. The phase advances every pump so
-                // the ramp's speed never depends on the throttle; the dispatch
-                // rides CYCLE_DISPATCH_HZ — ~17 LUT slots per frame at 15 Hz,
-                // still a smooth shimmer at a quarter of the display rate's CPU.
+                // The color cycle advances by wall-clock dt, so it runs at the
+                // same speed whatever the frame cost is. It never sets
+                // `animating` — the view doesn't move — so a running cycle
+                // doesn't drag the moving-divisor machinery in. The phase
+                // advances on every redraw so the ramp's speed never depends on
+                // the throttle; the dispatch rides CYCLE_INTERVAL.
                 let mut cycle_due = false;
                 if self.cycling {
                     let now = Instant::now();
@@ -1238,9 +1272,9 @@ impl ApplicationHandler<FrameReady> for App {
                     self.cycle_phase =
                         (self.cycle_phase + period / CYCLE_PERIOD_S * dt).rem_euclid(period);
                     palette::set_cycle_phase(self.cycle_phase);
-                    cycle_due = self.cycle_dispatched_at.is_none_or(|t| {
-                        now.saturating_duration_since(t).as_secs_f64() >= 1.0 / CYCLE_DISPATCH_HZ
-                    });
+                    cycle_due = self
+                        .cycle_dispatched_at
+                        .is_none_or(|t| now.saturating_duration_since(t) >= CYCLE_INTERVAL);
                     if cycle_due {
                         self.cycle_dispatched_at = Some(now);
                     }
@@ -1250,15 +1284,11 @@ impl ApplicationHandler<FrameReady> for App {
                 // frame dispatches too — at full resolution — so the screen
                 // never keeps showing the last reduced-res moving frame.
                 // A cycling frame dispatches on the throttle's due frames only; an animating
-                // cycle still dispatches every pump through the animating term.
+                // cycle still dispatches every step through the animating term.
                 if self.animating || cycle_due || settled {
                     self.dispatch_job();
                 }
                 self.present_ready();
-                if self.animating || self.cycling {
-                    // Keep the animation pumping at display rate.
-                    self.redraw();
-                }
                 if self.dump.is_some() {
                     self.dump_since.get_or_insert_with(Instant::now);
                     let due = self
@@ -1819,22 +1849,7 @@ mod sim_tests {
         let mut frames = 0u32;
         while animating {
             frames += 1;
-            // --- App::step_animation ---
-            let k = 1.0 - (-ANIM_RATE / 60.0).exp();
-            let ratio = target.scale / view.scale;
-            let s0 = view.scale;
-            view.scale = s0 * ratio.powf(k);
-            let denom = target.scale - s0;
-            let f = if denom.abs() > 1e-12 * s0 {
-                (view.scale - s0) / denom
-            } else {
-                k
-            };
-            view.center_re = view.center_re.add(&target.center_re.sub(&view.center_re).mul_f64(f));
-            view.center_im = view.center_im.add(&target.center_im.sub(&view.center_im).mul_f64(f));
-            let dr = target.center_re.sub(&view.center_re).to_f64();
-            let di = target.center_im.sub(&view.center_im).to_f64();
-            let settled = ratio.ln().abs() < 2e-3 && dr * dr + di * di < (0.25 * view.scale).powi(2);
+            let settled = ease_step(&mut view, &target, 1.0 / 60.0);
             if settled {
                 view = target.clone();
                 animating = false;
@@ -1926,17 +1941,70 @@ mod app_tests {
         app.render_ms_ema = Some(15.0);
         app.update_moving_div();
         assert_eq!(app.moving_div(), 2);
+        // 1/2 resolution is a quarter of the pixels: 40 ms becomes ~10 ms.
+        app.render_ms_ema = Some(40.0);
+        app.update_moving_div();
+        assert_eq!(app.moving_div(), 2);
         app.render_ms_ema = Some(100.0);
         app.update_moving_div();
         assert_eq!(app.moving_div(), 4);
 
         // Recovering: a small normalised time refines again (no stuck blur).
-        app.render_ms_ema = Some(9.0);
+        app.render_ms_ema = Some(20.0);
         app.update_moving_div();
         assert_eq!(app.moving_div(), 2);
         app.render_ms_ema = Some(6.0);
         app.update_moving_div();
         assert_eq!(app.moving_div(), 1);
+    }
+
+    /// Zooms and pans settle at every scale the viewer allows, down to the
+    /// smallest f64, and end exactly on the target.
+    #[test]
+    fn the_view_settles_at_any_depth() {
+        for scale in [1e-5, 1e-100, 1e-161, 1e-162, 1e-200, 1e-300, 1e-310, 1e-318, 5e-323] {
+            let start = View::new(-0.6, 0.0, scale);
+            let zoomed = |factor: f64, x: f64| {
+                let mut v = start.clone();
+                v.zoom_at(factor, x, 200.0, 1280, 720);
+                v
+            };
+            let mut panned = start.clone();
+            panned.pan(PAN_PX, -PAN_PX);
+            for (what, target) in [
+                ("zoom in", zoomed(1.0 / ZOOM_STEP, 640.0)),
+                ("zoom in at the pointer", zoomed(1.0 / ZOOM_STEP, 200.0)),
+                ("zoom out at the pointer", zoomed(ZOOM_STEP, 200.0)),
+                ("pan", panned),
+            ] {
+                let mut view = start.clone();
+                let steps = (1..=100).find(|_| ease_step(&mut view, &target, 1.0 / 60.0));
+                assert!(steps.is_some(), "{what} at scale {scale:e} never settled");
+            }
+        }
+    }
+
+    /// Steps are paced rather than run back to back: nothing is due while the
+    /// app is idle, a moving view steps at [`STEP_INTERVAL`], and a color
+    /// cycle on its own wakes only for its own frames.
+    #[test]
+    fn steps_are_paced() {
+        let now = Instant::now();
+        let mut app = App::default();
+        assert_eq!(app.next_step(now), None, "idle");
+
+        app.begin_move();
+        assert_eq!(app.next_step(now), Some(now), "a move starts at once");
+        app.last_step = Some(now);
+        assert_eq!(app.next_step(now), Some(now + STEP_INTERVAL));
+        app.begin_move();
+        assert_eq!(app.next_step(now), Some(now + STEP_INTERVAL), "more input doesn't step sooner");
+
+        app.cycling = true;
+        app.cycle_dispatched_at = Some(now);
+        assert_eq!(app.next_step(now), Some(now + STEP_INTERVAL));
+        app.animating = false;
+        assert_eq!(app.next_step(now), Some(now + CYCLE_INTERVAL));
     }
 
     /// The pool size the worker converges on: frames whose CPU work fits the
