@@ -1089,6 +1089,11 @@ pub(crate) unsafe fn shade_group_avx2(
     for &o in &orig[..n] {
         survivors |= 1 << o;
     }
+    if let Some(diag) = ctx.diag {
+        diag.lane_iters.fetch_add(lane_iters as u64, Ordering::Relaxed);
+        diag.group_trips.fetch_add((iter - consts.skip) as u64, Ordering::Relaxed);
+        diag.survivors.fetch_add(survivors.count_ones() as u64, Ordering::Relaxed);
+    }
     #[cfg(test)]
     if LANE_ITERS_ON.load(Ordering::Relaxed) {
         LANE_ITERS.fetch_add(lane_iters as u64, Ordering::Relaxed);

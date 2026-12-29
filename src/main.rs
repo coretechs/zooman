@@ -49,6 +49,7 @@ mod simd_neon;
 // and `reference` modules are retired here.
 mod view;
 mod palette;
+mod bench;
 
 use std::io::BufWriter;
 use std::num::NonZeroU32;
@@ -70,7 +71,7 @@ use crate::view::{View, BASE_SCALE};
 use crate::orbit::ReferenceOrbitN;
 
 /// Zoom factor applied per wheel notch (line-mode scrolling).
-const ZOOM_STEP: f64 = 1.3;
+pub(crate) const ZOOM_STEP: f64 = 1.3;
 /// Pan distance per arrow-key press, in screen pixels.
 const PAN_PX: f64 = 60.0;
 
@@ -1334,7 +1335,7 @@ impl ApplicationHandler<FrameReady> for App {
 }
 
 /// A rayon pool of `threads` worker threads.
-fn build_pool(threads: usize) -> rayon::ThreadPool {
+pub(crate) fn build_pool(threads: usize) -> rayon::ThreadPool {
     rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .build()
@@ -1360,7 +1361,7 @@ fn adapt_pool(threads: usize, nproc: usize, render_ms: f64, budget_ms: f64) -> u
 
 /// Copy `src` (sw×sh) into `dst` (dw×dh) with nearest-neighbour sampling;
 /// a plain memcpy when the sizes already match.
-fn blit_nearest(src: &[u32], dst: &mut [u32], sw: u32, sh: u32, dw: u32, dh: u32) {
+pub(crate) fn blit_nearest(src: &[u32], dst: &mut [u32], sw: u32, sh: u32, dw: u32, dh: u32) {
     if sw == dw && sh == dh {
         dst.copy_from_slice(src);
         return;
@@ -1419,7 +1420,7 @@ fn key_zoom_factor(key: &str) -> Option<f64> {
 /// window's extent in both directions, centred on the view: a window with a
 /// wider aspect than the image's maps its width onto the image's width, a
 /// taller one its height (so nothing on screen is cut off).
-fn screenshot_step(scale: f64, win_w: u32, win_h: u32, img_w: u32, img_h: u32) -> f64 {
+pub(crate) fn screenshot_step(scale: f64, win_w: u32, win_h: u32, img_w: u32, img_h: u32) -> f64 {
     let by_width = scale * win_w as f64 / img_w as f64;
     let by_height = scale * win_h as f64 / img_h as f64;
     by_width.max(by_height)
@@ -1568,6 +1569,9 @@ fn wheel_factor(delta: MouseScrollDelta) -> Option<f64> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--bench") {
+        return bench::run(&args[1..]);
+    }
     if args.first().map(String::as_str) == Some("--profile") {
         return profile();
     }

@@ -666,14 +666,14 @@ fn bla_eps_for(plain_end: u32) -> f64 {
 /// [`render_extents_in`].
 pub fn render(view: &View, width: u32, height: u32, out: &mut [u32]) -> RenderMeta {
     let mut orbit = ReferenceOrbitN::new();
-    render_impl(view, view.scale, width, height, out, false, None, &mut orbit, &[], None)
+    render_impl(view, view.scale, width, height, out, false, None, &mut orbit, &[], None, None).0
 }
 
 /// Render without perturbation — the classic per-pixel fixed-point loop,
 /// on [`FxN`]. Kept for comparison and for the equivalence tests.
 pub fn render_direct(view: &View, width: u32, height: u32, out: &mut [u32]) -> RenderMeta {
     let mut orbit = ReferenceOrbitN::new();
-    render_impl(view, view.scale, width, height, out, true, None, &mut orbit, &[], None)
+    render_impl(view, view.scale, width, height, out, true, None, &mut orbit, &[], None, None).0
 }
 
 /// Render a frame covering the view's *full* extent at a coarser step
@@ -682,7 +682,7 @@ pub fn render_direct(view: &View, width: u32, height: u32, out: &mut [u32]) -> R
 /// the full-res one only by sampling, never by framing).
 pub fn render_extents(view: &View, step: f64, width: u32, height: u32, out: &mut [u32]) -> RenderMeta {
     let mut orbit = ReferenceOrbitN::new();
-    render_impl(view, step, width, height, out, false, None, &mut orbit, &[], None)
+    render_impl(view, step, width, height, out, false, None, &mut orbit, &[], None, None).0
 }
 
 /// [`render_extents`] on a caller-chosen rayon pool. The app's worker uses
@@ -702,7 +702,7 @@ pub fn render_extents_in(
     height: u32,
     out: &mut [u32],
 ) -> RenderMeta {
-    render_impl(view, step, width, height, out, false, Some(pool), orbit, &[], None)
+    render_impl(view, step, width, height, out, false, Some(pool), orbit, &[], None, None).0
 }
 
 /// Colour-mapping metadata carried with a rendered frame: the adaptive
@@ -827,7 +827,8 @@ pub fn render_blit_in(
         orbit,
         &[],
         Some((prev, dx, dy, prev_meta)),
-    )
+        None,
+    ).0
 }
 
 /// Exact inputs that define the reference orbit build. Comparing the fixed-
@@ -899,6 +900,121 @@ pub(crate) struct RenderCache {
     seed: Option<SeedSetup>,
 }
 
+/// Per-frame phase timings collected only by the `--bench` harness or
+/// `MB_BENCH=1`. Public renders and the app pass no diagnostics and leave
+/// every field at zero without calling the clock.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RenderTimings {
+    pub total_ms: f64,
+    pub palette_ms: f64,
+    pub orbit_ms: f64,
+    pub prepass_ms: f64,
+    pub sa_probe_ms: f64,
+    pub seed_setup_ms: f64,
+    pub group_consts_ms: f64,
+    pub pan_shift_ms: f64,
+    pub rows_ms: f64,
+    pub prepass_samples: usize,
+    pub prepass_nan: usize,
+    pub orbit_rebuilt: bool,
+    pub prepass_ran: bool,
+    pub prepass_computed: bool,
+    pub prepass_reused: bool,
+    pub seed_rebuilt: bool,
+    pub seed_reused: bool,
+    pub blit_applied: bool,
+}
+
+/// Bench-only atomic counters shared by the row workers. Public renders pass
+/// `None` through [`FrameCtx`], so no counter is touched on the default path.
+#[derive(Default)]
+pub(crate) struct DiagCounters {
+    pub(crate) marginal: AtomicU64,
+    pub(crate) unseeded_retry: AtomicU64,
+    pub(crate) unseeded_resolved: AtomicU64,
+    pub(crate) rederived: AtomicU64,
+    pub(crate) lane_iters: AtomicU64,
+    pub(crate) group_trips: AtomicU64,
+    pub(crate) survivors: AtomicU64,
+}
+
+/// Plain snapshot of [`DiagCounters`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DiagCounts {
+    pub marginal: u64,
+    pub unseeded_retry: u64,
+    pub unseeded_resolved: u64,
+    pub rederived: u64,
+    pub lane_iters: u64,
+    pub group_trips: u64,
+    pub survivors: u64,
+}
+
+impl DiagCounters {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn snapshot(&self) -> DiagCounts {
+        DiagCounts {
+            marginal: self.marginal.load(Ordering::Relaxed),
+            unseeded_retry: self.unseeded_retry.load(Ordering::Relaxed),
+            unseeded_resolved: self.unseeded_resolved.load(Ordering::Relaxed),
+            rederived: self.rederived.load(Ordering::Relaxed),
+            lane_iters: self.lane_iters.load(Ordering::Relaxed),
+            group_trips: self.group_trips.load(Ordering::Relaxed),
+            survivors: self.survivors.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Bench-only entry for a full/reduced frame: same code as [`render_extents`]
+/// with an optional worker pool and phase/counter diagnostics.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_extents_diag(
+    pool: Option<&rayon::ThreadPool>,
+    orbit: &mut ReferenceOrbitN,
+    view: &View,
+    step: f64,
+    width: u32,
+    height: u32,
+    out: &mut [u32],
+    diag: &DiagCounters,
+) -> (RenderMeta, RenderTimings) {
+    render_impl(view, step, width, height, out, false, pool, orbit, &[], None, Some(diag))
+}
+
+/// Bench-only entry for a drag-blit frame with phase/counter diagnostics.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_blit_diag(
+    pool: Option<&rayon::ThreadPool>,
+    orbit: &mut ReferenceOrbitN,
+    view: &View,
+    step: f64,
+    width: u32,
+    height: u32,
+    prev: &[u32],
+    prev_meta: RenderMeta,
+    dx: i64,
+    dy: i64,
+    out: &mut [u32],
+    diag: &DiagCounters,
+) -> (RenderMeta, RenderTimings) {
+    render_impl(
+        view,
+        step,
+        width,
+        height,
+        out,
+        false,
+        pool,
+        orbit,
+        &[],
+        Some((prev, dx, dy, prev_meta)),
+        Some(diag),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_impl(
     view: &View,
@@ -918,9 +1034,12 @@ fn render_impl(
     // full render would.
     regions: &[Region],
     blit: Option<(&[u32], i64, i64, RenderMeta)>,
-) -> RenderMeta {
+    diag: Option<&DiagCounters>,
+) -> (RenderMeta, RenderTimings) {
     let bench = bench_enabled();
+    let collect = bench || diag.is_some();
     let t_all = std::time::Instant::now();
+    let mut timings = RenderTimings::default();
     let half_w = width as f64 * 0.5;
     let half_h = height as f64 * 0.5;
     let max_iter = view.max_iter();
@@ -928,6 +1047,9 @@ fn render_impl(
     let t_pal = std::time::Instant::now();
     let mut palette = Palette::build(depth);
     let pal_ms = t_pal.elapsed().as_secs_f64() * 1e3;
+    if collect {
+        timings.palette_ms = pal_ms;
+    }
 
     // Fixed-point grid for this frame's coordinates, and whether the f64
     // perturbation delta loop can still place pixels accurately: below
@@ -984,6 +1106,10 @@ fn render_impl(
     } else {
         0.0
     };
+    if collect {
+        timings.orbit_ms = ref_ms;
+        timings.orbit_rebuilt = orbit_rebuilt;
+    }
 
     // Adaptive escape-range normalization + interior-mass hint: a
     // resolution-independent fixed normalised sample grid (continuous
@@ -1002,6 +1128,8 @@ fn render_impl(
         && orbit.period.is_none()
         && orbit.wild_from > max_iter;
     let mut prepass_ran = false;
+    let mut prepass_computed = false;
+    let mut prepass_reused = false;
     let mut nan_samples = 0usize;
     if adaptive_on || need_hint {
         prepass_ran = true;
@@ -1009,13 +1137,19 @@ fn render_impl(
         let hit = orbit.render_cache.prepass_key == Some(window_key);
         let reuse = hit && !(adaptive_on && orbit.render_cache.prepass_window.is_none());
         if !reuse {
+            prepass_computed = true;
+            let t_pre = if collect { Some(std::time::Instant::now()) } else { None };
             let mut samples = escape_samples(&*orbit, view.scale, max_iter, pool);
             let nan = SAMPLE_NX * SAMPLE_NY - samples.len();
             let window = if adaptive_on { escape_window(&mut samples) } else { None };
             orbit.render_cache.prepass_key = Some(window_key);
             orbit.render_cache.prepass_nan = nan;
             orbit.render_cache.prepass_window = if adaptive_on { Some(window) } else { None };
+            if let Some(t0) = t_pre {
+                timings.prepass_ms = t0.elapsed().as_secs_f64() * 1e3;
+            }
         } else {
+            prepass_reused = true;
             #[cfg(test)]
             SETUP_CACHE_HITS[1].fetch_add(1, Ordering::Relaxed);
         }
@@ -1041,6 +1175,18 @@ fn render_impl(
         }
     }
 
+    if collect {
+        timings.prepass_ran = prepass_ran;
+        timings.prepass_computed = prepass_computed;
+        timings.prepass_reused = prepass_reused;
+        timings.prepass_nan = nan_samples;
+        timings.prepass_samples = if prepass_ran {
+            SAMPLE_NX * SAMPLE_NY - nan_samples
+        } else {
+            0
+        };
+    }
+
     // Analytic interior pre-classification (step 4): on shallow frames,
     // membership in the main cardioid or period-2 bulb is decided by closed
     // form before the orbit runs. Only interior pixels can be pre-classified,
@@ -1054,7 +1200,10 @@ fn render_impl(
     // row loop's render work.
     #[cfg(test)]
     if crate::simd::group_trap() == 2 {
-        return RenderMeta { palette_gen: crate::palette::palette_gen(), ..Default::default() };
+        return (
+            RenderMeta { palette_gen: crate::palette::palette_gen(), ..Default::default() },
+            timings,
+        );
     }
     let (cx0, cy0) = (cre.to_f64(), cim.to_f64());
     let coord_frac = cre.frac.max(cim.frac).max(frac);
@@ -1082,13 +1231,18 @@ fn render_impl(
         sa_margin_override: SA_MARGIN_OVERRIDE.load(Ordering::Relaxed),
         sa_lin_tol2_override: SA_LIN_TOL2_OVERRIDE.load(Ordering::Relaxed),
     };
+    let mut seed_rebuilt = false;
+    let mut seed_reused = false;
     let seed_setup = if orbit.render_cache.seed_key == Some(seed_key) {
+        seed_reused = true;
         #[cfg(test)]
         SETUP_CACHE_HITS[2].fetch_add(1, Ordering::Relaxed);
         orbit.render_cache.seed.expect("seed cache key without value")
     } else {
+        seed_rebuilt = true;
         let setup = {
             let reference: &ReferenceOrbitN = orbit;
+            let t_probe = if collect { Some(std::time::Instant::now()) } else { None };
             let requested_skip =
                 if !direct && override_skip != u32::MAX && reference.period.is_none() {
                     let plain_end = if reference.wild_from <= max_iter {
@@ -1102,6 +1256,10 @@ fn render_impl(
                 } else {
                     0
                 };
+            if let Some(t0) = t_probe {
+                timings.sa_probe_ms = t0.elapsed().as_secs_f64() * 1e3;
+            }
+            let t_seed = if collect { Some(std::time::Instant::now()) } else { None };
             let (skip, seed_re, seed_im, seed_bmag, seed_berr, seed_c2, seed_rrepr) =
                 setup_seed(
                     reference,
@@ -1110,6 +1268,9 @@ fn render_impl(
                     dmax_l1,
                     override_skip == u32::MAX,
                 );
+            if let Some(t0) = t_seed {
+                timings.seed_setup_ms = t0.elapsed().as_secs_f64() * 1e3;
+            }
             SeedSetup {
                 skip,
                 seed_re,
@@ -1124,6 +1285,10 @@ fn render_impl(
         orbit.render_cache.seed = Some(setup);
         setup
     };
+    if collect {
+        timings.seed_rebuilt = seed_rebuilt;
+        timings.seed_reused = seed_reused;
+    }
     let reference: &ReferenceOrbitN = orbit;
     let frame = FrameCtx {
         reference,
@@ -1144,6 +1309,7 @@ fn render_impl(
         seed_c2: seed_setup.seed_c2,
         seed_rrepr: seed_setup.seed_rrepr,
         retire: if prepass_ran { nan_samples >= 8 } else { true },
+        diag,
     };
     let meta = RenderMeta {
         norm_lo_bits: norm_lo.to_bits(),
@@ -1156,14 +1322,24 @@ fn render_impl(
     // kernel then only builds its row constants per row.
     #[cfg(not(target_arch = "aarch64"))]
     let group_consts = if groups {
-        Some(unsafe { crate::simd::group_consts(&frame, &palette) })
+        let t_gc = if collect { Some(std::time::Instant::now()) } else { None };
+        let consts = unsafe { crate::simd::group_consts(&frame, &palette) };
+        if let Some(t0) = t_gc {
+            timings.group_consts_ms = t0.elapsed().as_secs_f64() * 1e3;
+        }
+        Some(consts)
     } else {
         None
     };
     let blit_regions: [Region; 2];
     let regions: &[Region] = if let Some((prev, dx, dy, prev_meta)) = blit {
         if prev_meta == meta && meta.seed_skip == 0 {
+            let t_pan = if collect { Some(std::time::Instant::now()) } else { None };
             pan_shift(prev, out, width, height, dx, dy);
+            if let Some(t0) = t_pan {
+                timings.pan_shift_ms = t0.elapsed().as_secs_f64() * 1e3;
+            }
+            timings.blit_applied = true;
             let (horizontal, vertical) = pan_strips(dx, dy, width, height);
             blit_regions = [horizontal.unwrap_or_else(Region::empty), vertical.unwrap_or_else(Region::empty)];
             &blit_regions
@@ -1181,6 +1357,7 @@ fn render_impl(
     // the atomics.
     let full = Region { cols: (0, width as usize), rows: (0, height as usize) };
     let regions: &[Region] = if regions.is_empty() { std::slice::from_ref(&full) } else { regions };
+    let t_rows = if collect { Some(std::time::Instant::now()) } else { None };
     for region in regions {
         let (c0, c1) = region.cols;
         let (r0, r1) = region.rows;
@@ -1262,16 +1439,34 @@ fn render_impl(
             None => render_rows(),
         }
     }
+    if let Some(t0) = t_rows {
+        timings.rows_ms = t0.elapsed().as_secs_f64() * 1e3;
+    }
 
+    let total_ms = t_all.elapsed().as_secs_f64() * 1e3;
+    timings.total_ms = total_ms;
     if bench {
-        let total_ms = t_all.elapsed().as_secs_f64() * 1e3;
         let loop_ms = total_ms - pal_ms - ref_ms;
         eprintln!(
-            "  [bench] total {:.3} ms | palette {:.3} ms | ref-orbit {:.3} ms | loop {:.3} ms",
-            total_ms, pal_ms, ref_ms, loop_ms,
+            "  [bench] total {:.3} ms | palette {:.3} ms | ref-orbit {:.3} ms | loop {:.3} ms | prepass {:.3} ms | sa-probe {:.3} ms | seed {:.3} ms | group-consts {:.3} ms | rows {:.3} ms | pan-shift {:.3} ms | cache orbit={} prepass={} seed={} | samples {} nan {}",
+            total_ms,
+            pal_ms,
+            ref_ms,
+            loop_ms,
+            timings.prepass_ms,
+            timings.sa_probe_ms,
+            timings.seed_setup_ms,
+            timings.group_consts_ms,
+            timings.rows_ms,
+            timings.pan_shift_ms,
+            if timings.orbit_rebuilt { "rebuild" } else { "hit" },
+            if timings.prepass_reused { "hit" } else if timings.prepass_computed { "run" } else { "none" },
+            if timings.seed_reused { "hit" } else if timings.seed_rebuilt { "run" } else { "none" },
+            timings.prepass_samples,
+            timings.prepass_nan,
         );
     }
-    meta
+    (meta, timings)
 }
 
 /// Exact re-derivations (calls into the fixed-point path) since the last
@@ -2188,6 +2383,8 @@ pub(crate) struct FrameCtx<'a> {
     pub seed_rrepr: f64,
     /// Per-frame retirement/lock permission (measured interior-mass probe).
     pub retire: bool,
+    /// Bench-only counter sink; `None` on the public/app path.
+    pub diag: Option<&'a DiagCounters>,
 }
 
 impl<'a> FrameCtx<'a> {
@@ -2232,6 +2429,9 @@ impl<'a> FrameCtx<'a> {
     /// Re-derive one pixel through the full-precision fixed-point path.
     #[inline]
     pub fn rederive(&self, xoff_px: f64, yoff_px: f64, palette: &Palette) -> u32 {
+        if let Some(diag) = self.diag {
+            diag.rederived.fetch_add(1, Ordering::Relaxed);
+        }
         let (cx, cy) = self.pixel_coord(xoff_px, yoff_px);
         shade_rederive(&cx, &cy, self.max_iter, palette)
     }
@@ -2367,7 +2567,13 @@ pub(crate) fn trusted_escape_color(palette: &Palette, iter: u32, m: f64, zabs: f
 /// pixel that is marginal unseeded as well reaches the exact path. An
 /// unseeded frame goes straight there.
 pub(crate) fn resolve_marginal(ctx: &FrameCtx<'_>, xoff_px: f64, yoff_px: f64, palette: &Palette) -> u32 {
+    if let Some(diag) = ctx.diag {
+        diag.marginal.fetch_add(1, Ordering::Relaxed);
+    }
     if ctx.skip != 0 && !DISTANCE_ESTIMATE.load(Ordering::Relaxed) {
+        if let Some(diag) = ctx.diag {
+            diag.unseeded_retry.fetch_add(1, Ordering::Relaxed);
+        }
         #[cfg(test)]
         UNSEEDED_RETRIES[0].fetch_add(1, Ordering::Relaxed);
         let (dcx, dcy) = (ctx.dcx(xoff_px), ctx.dcy(yoff_px));
@@ -2377,6 +2583,9 @@ pub(crate) fn resolve_marginal(ctx: &FrameCtx<'_>, xoff_px: f64, yoff_px: f64, p
             Walk::Marginal => None,
         };
         if let Some(color) = resolved {
+            if let Some(diag) = ctx.diag {
+                diag.unseeded_resolved.fetch_add(1, Ordering::Relaxed);
+            }
             #[cfg(test)]
             UNSEEDED_RETRIES[1].fetch_add(1, Ordering::Relaxed);
             return color;
@@ -6812,6 +7021,7 @@ mod tests {
             seed_c2: 0.0,
             seed_rrepr: 0.0,
             retire: true,
+            diag: None,
         };
         let (color, outcome) = shade_perturbed(&frame, dcx / view.scale, dcy / view.scale, &palette);
         println!("pixel (62,0) dcx {dcx} dcy {dcy} -> color {color:#x} outcome {:?}", outcome as u8);
