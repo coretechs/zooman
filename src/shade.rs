@@ -455,8 +455,11 @@ fn walk_delta<const RIGOROUS: bool>(
             }
         }
 
-        let rr_u = reference.z_re(k);
-        let ri_u = reference.z_im(k);
+        // On a non-rebase step `k` is unchanged, so the state already loaded
+        // at the top of the loop is the current reference point; on a rebase
+        // `k` is reset to 0, where the reference orbit starts at exactly 0
+        // (R_0 = 0, positive zero), matching a fresh `z_re(0)/z_im(0)` read.
+        let (rr_u, ri_u) = if rebase { (0.0, 0.0) } else { (rr, ri) };
         let ndre = 2.0 * rr_u * dre - 2.0 * ri_u * dzi + dre * dre - dzi * dzi + dcx;
         let ndzi = 2.0 * rr_u * dzi + 2.0 * ri_u * dre + 2.0 * dre * dzi + dcy;
         if RIGOROUS {
@@ -1067,6 +1070,14 @@ fn render_impl(
     // allocation, unlike v1's `Fx::from_f64` per coordinate.
     let cre = view.center_re;
     let cim = view.center_im;
+    // Effective coordinate grid: the centre's fixed-point grid may already be
+    // finer than the step-derived one, and `build_into` shifts the centre up
+    // onto the finer grid and adds it, so the orbit it builds is the same
+    // whatever coarser `frac` the frame requests. Keying/building with this
+    // effective frac lets the same view reuse its orbit and pre-pass cache
+    // across reduced/full divisor flips (the seed key still includes the
+    // frame geometry, so it recomputes at the settle).
+    let coord_frac = cre.frac.max(cim.frac).max(frac);
 
     // Group loop (steps 5/8 — AVX2 on x86_64, NEON on aarch64): any
     // perturbed frame with room for a full group, periodic references
@@ -1090,11 +1101,11 @@ fn render_impl(
         && !de_on
         && crate::simd::groups_available();
 
-    let orbit_key = OrbitKey { center_re: cre, center_im: cim, max_iter, frac };
+    let orbit_key = OrbitKey { center_re: cre, center_im: cim, max_iter, frac: coord_frac };
     let t_ref = std::time::Instant::now();
     let orbit_rebuilt = orbit.render_cache.orbit_key != Some(orbit_key);
     if orbit_rebuilt {
-        orbit.build_into(&view.center_re, &view.center_im, max_iter, frac);
+        orbit.build_into(&view.center_re, &view.center_im, max_iter, coord_frac);
         orbit.render_cache = RenderCache::default();
         orbit.render_cache.orbit_key = Some(orbit_key);
     } else {
@@ -1210,7 +1221,6 @@ fn render_impl(
         );
     }
     let (cx0, cy0) = (cre.to_f64(), cim.to_f64());
-    let coord_frac = cre.frac.max(cim.frac).max(frac);
     let ref_x_px = 0.0f64;
     let ref_y_px = 0.0f64;
     let max_dcx = step * (half_w + (ref_x_px.abs()));
@@ -7562,6 +7572,221 @@ mod tests {
         }
     }
 
+    /// WP-06/P1.5 gate: the hoisted `walk_delta` (reusing the loop-top `rr/ri`
+    /// on non-rebase, `+0.0` on rebase) must be bit-identical to the old
+    /// post-rebase reload on every step, including rebases forced by both the
+    /// cancellation test and an escaping reference. Returns the walk plus
+    /// `(rebase_steps, non_rebase_steps)` so the test proves both paths ran.
+    #[allow(clippy::too_many_arguments)]
+    fn walk_delta_reload_ref<const RIGOROUS: bool>(
+        reference: &ReferenceOrbitN,
+        dcx: f64,
+        dcy: f64,
+        dre0: f64,
+        dzi0: f64,
+        e0: f64,
+        skip: u32,
+        max_iter: u32,
+    ) -> (Walk, usize, usize) {
+        const EPS: f64 = f64::EPSILON;
+        let force_last = reference_force_last(reference);
+        let rerr = reference.cycle_err;
+        let dc1 = dcx.abs() + dcy.abs();
+        let dc_err = 2.0 * EPS * dc1;
+        let (mut dre, mut dzi, mut e) = (dre0, dzi0, e0);
+        let mut k = skip as usize;
+        let lock_p = if RIGOROUS { 0 } else { reference.period.map_or(0, |p| p as usize) };
+        let mut lock_tick = lock_p;
+        let mut lock_prev = (0.0f64, 0.0f64);
+        let mut lock_gap = f64::MAX;
+        let mut rebases = 0usize;
+        let mut non_rebases = 0usize;
+
+        for iter in skip..max_iter {
+            let rr = reference.z_re(k);
+            let ri = reference.z_im(k);
+            let zr = rr + dre;
+            let zi = ri + dzi;
+            let m = zr * zr + zi * zi;
+            if lock_p != 0 {
+                lock_tick -= 1;
+                if lock_tick == 0 {
+                    lock_tick = lock_p;
+                    let (dr, di) = (zr - lock_prev.0, zi - lock_prev.1);
+                    let gap = dr * dr + di * di;
+                    let converged = gap < 0.5 * lock_gap || lock_gap < LOCK_FLOOR;
+                    if iter as usize >= 2 * lock_p && gap < PERIOD_TOL2 && converged {
+                        return (Walk::Interior, rebases, non_rebases);
+                    }
+                    lock_gap = gap;
+                    lock_prev = (zr, zi);
+                }
+            }
+            let zabs = if RIGOROUS { m.sqrt() } else { 0.0 };
+            let ez = if RIGOROUS { e + EPS * ((rr.abs() + ri.abs()) + 2.0 * zabs) + rerr } else { 0.0 };
+
+            if m > BAIL_SQUARED {
+                if !RIGOROUS {
+                    return (Walk::Escaped { iter, m, zabs: 0.0, ez: 0.0 }, rebases, non_rebases);
+                }
+                let hi = 16.0 + ez;
+                if m > hi * hi {
+                    return (Walk::Escaped { iter, m, zabs, ez }, rebases, non_rebases);
+                }
+                return (Walk::Marginal, rebases, non_rebases);
+            }
+            if RIGOROUS {
+                let lo = 16.0 - ez;
+                if ez.is_nan() || ez >= 16.0 || m.is_nan() || m > lo * lo {
+                    return (Walk::Marginal, rebases, non_rebases);
+                }
+            } else if m.is_nan() {
+                return (Walk::Marginal, rebases, non_rebases);
+            }
+
+            let d2 = dre * dre + dzi * dzi;
+            let rebase = m < d2 || k >= force_last;
+            if rebase {
+                rebases += 1;
+                dre = zr;
+                dzi = zi;
+                k = 0;
+                if RIGOROUS {
+                    e = ez;
+                }
+            } else {
+                non_rebases += 1;
+            }
+
+            // The old reload: unchanged `k` on non-rebase, `R_0` on rebase.
+            let rr_u = reference.z_re(k);
+            let ri_u = reference.z_im(k);
+            let ndre = 2.0 * rr_u * dre - 2.0 * ri_u * dzi + dre * dre - dzi * dzi + dcx;
+            let ndzi = 2.0 * rr_u * dzi + 2.0 * ri_u * dre + 2.0 * dre * dzi + dcy;
+            if RIGOROUS {
+                let r1u = rr_u.abs() + ri_u.abs();
+                let d1 = dre.abs() + dzi.abs();
+                let nd1 = ndre.abs() + ndzi.abs();
+                let scale = 2.0 * r1u * d1 + d1 * d1 + dc1 + nd1;
+                e = e * (2.0 * (zabs + ez) + e)
+                    + 16.0 * EPS * scale
+                    + 2.0 * EPS * r1u * d1
+                    + dc_err
+                    + if rebase { 0.0 } else { 2.0 * rerr * d1 };
+            }
+            dre = ndre;
+            dzi = ndzi;
+            k += 1;
+        }
+        (Walk::Interior, rebases, non_rebases)
+    }
+
+    fn walk_bits(w: Walk) -> (u8, u32, u64, u64, u64) {
+        match w {
+            Walk::Escaped { iter, m, zabs, ez } => {
+                (1, iter, m.to_bits(), zabs.to_bits(), ez.to_bits())
+            }
+            Walk::Interior => (0, 0, 0, 0, 0),
+            Walk::Marginal => (2, 0, 0, 0, 0),
+        }
+    }
+
+    #[test]
+    fn walk_delta_matches_unhoisted_reference() {
+        let _lock = FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _globals = TestGlobals;
+        let mut after20 = View::default();
+        for _ in 0..20 {
+            after20.zoom_at(1.0 / crate::ZOOM_STEP, 353.0, 360.0, 1280, 720);
+        }
+        let views = [
+            ("initial", View::default()),
+            ("cardioid-boundary", View::new(0.3221, 0.0493, crate::view::BASE_SCALE)),
+            ("escaping-reference", View::new(-0.9, 0.3, crate::view::BASE_SCALE)),
+            ("spiral-1e-12", View::new(-1.749_438_805_518_34, 6e-16, 1e-12)),
+            ("after-20", after20),
+        ];
+        let mut total_rebases = 0usize;
+        let mut total_non_rebases = 0usize;
+        for (label, view) in views {
+            let max_iter = view.max_iter().min(600);
+            let frac = frac_for_scale(view.scale);
+            let mut orbit = ReferenceOrbitN::new();
+            orbit.build_into(&view.center_re, &view.center_im, max_iter, frac);
+            // A 17x17 offset grid over ~16 px around the centre exercises
+            // escaping, interior and boundary pixels; both seeded and
+            // unseeded starts cover the skip phase.
+            for (gy, gx) in (0..17u32).flat_map(|y| (0..17u32).map(move |x| (y, x))) {
+                let dcx = (gx as f64 - 8.0) * view.scale;
+                let dcy = (gy as f64 - 8.0) * view.scale;
+                for skip in [0u32, 3] {
+                    let skip = skip.min(max_iter.saturating_sub(1));
+                    let seeded = if skip > 0 {
+                        let (sr, si) = orbit.seed(skip as usize);
+                        (sr * dcx - si * dcy, sr * dcy + si * dcx, 0.0)
+                    } else {
+                        (0.0, 0.0, 0.0)
+                    };
+                    let (sr, si, se) = seeded;
+                    for rigorous in [false, true] {
+                        let new = if rigorous {
+                            walk_delta::<true>(&orbit, dcx, dcy, sr, si, se, skip, max_iter)
+                        } else {
+                            walk_delta::<false>(&orbit, dcx, dcy, sr, si, se, skip, max_iter)
+                        };
+                        let (old, rebases, non_rebases) = if rigorous {
+                            walk_delta_reload_ref::<true>(
+                                &orbit, dcx, dcy, sr, si, se, skip, max_iter,
+                            )
+                        } else {
+                            walk_delta_reload_ref::<false>(
+                                &orbit, dcx, dcy, sr, si, se, skip, max_iter,
+                            )
+                        };
+                        assert_eq!(
+                            walk_bits(new),
+                            walk_bits(old),
+                            "{label} pixel ({gx},{gy}) skip {skip} rigorous {rigorous}: new != reloaded reference",
+                        );
+                        total_rebases += rebases;
+                        total_non_rebases += non_rebases;
+                    }
+                }
+            }
+        }
+        assert!(total_rebases > 0, "test never exercised a rebase step");
+        assert!(total_non_rebases > 0, "test never exercised a non-rebase step");
+    }
+
+    /// Scalar (`SIMD_GROUPS=false`) path end-to-end parity vs the fixed-point
+    /// direct oracle after the `walk_delta` hoist: agreement must stay within
+    /// the existing ≥99.9% near parity contract on shallow and deep fixtures.
+    #[test]
+    fn scalar_walk_matches_direct_oracle() {
+        let _lock = FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _globals = TestGlobals;
+        set_sa_skip(false);
+        set_adaptive_norm(false);
+        set_analytic_interior(false);
+        set_simd_groups(false);
+        for (label, view, w, h) in [
+            ("cardioid-boundary", View::new(0.3221, 0.0493, crate::view::BASE_SCALE), 32u32, 24u32),
+            ("initial", View::default(), 24u32, 16u32),
+            ("spiral-1e-12", View::new(-1.749_438_805_518_34, 6e-16, 1e-12), 24u32, 16u32),
+        ] {
+            let mut scalar = vec![0u32; (w * h) as usize];
+            let mut direct = vec![0u32; (w * h) as usize];
+            render(&view, w, h, &mut scalar);
+            render_direct(&view, w, h, &mut direct);
+            let near = near_fraction(&scalar, &direct);
+            assert!(near > 0.999, "{label}: scalar vs direct near {:.4}%", near * 100.0);
+        }
+        set_simd_groups(true);
+        set_adaptive_norm(true);
+        set_analytic_interior(true);
+        set_sa_skip(true);
+    }
+
     /// The re-derivation loop's fixed-point squares must hold an escaped
     /// `z`: the bail check runs before the squaring, so the loop squares
     /// values up to `|z|² + |c| ≈ 272`. The integer part of its limb budget
@@ -8226,13 +8451,9 @@ mod tests {
 
     /// Regression (P1.3): a d=2 moving frame (`step = 2 * scale`) followed
     /// by its full-res d=1 settle frame (`step = scale`) of the same view
-    /// should reuse the reference orbit (and pre-pass) cache. Today
-    /// `OrbitKey` is keyed on `frac_for_scale(step)`, which changes with the
-    /// divisor even though the centre's fixed-point grid already provides a
-    /// finer `coord_frac`; the settle frame rebuilds the orbit instead of
-    /// hitting the cache.
+    /// reuses the reference orbit and pre-pass window cache. The settle's
+    /// seed key still changes with the frame geometry, so it recomputes.
     #[test]
-    #[ignore = "P1.3 bug: OrbitKey includes frac_for_scale(step); d=2 -> d=1 settle rebuilds the orbit"]
     fn orbit_cache_survives_reduced_to_full_settle() {
         let _lock = FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _globals = TestGlobals;
@@ -8258,8 +8479,8 @@ mod tests {
         render(&view, w, h, &mut fresh);
         assert_eq!(settle, fresh, "settle pixels differ from a fresh render");
         assert_eq!(
-            second[0], 1,
-            "d=2 -> d=1 settle rebuilt the orbit instead of hitting the cache (hits: {second:?})"
+            second, [1, 1, 0],
+            "d=2 -> d=1 settle must hit the orbit and pre-pass caches and rebuild the seed (hits: {second:?})"
         );
     }
 
@@ -8267,40 +8488,69 @@ mod tests {
     /// coarser step-derived frac or the effective coordinate frac (the
     /// centre's grid) must produce bit-identical orbit/seed arrays. The
     /// centre addition aligns each state onto the finer grid after step 0,
-    /// so the two grids only differ in metadata today.
+    /// so the two grids only differ in metadata today. Checked across the
+    /// standard bench fixture matrix at both full-res and d=2 steps (the
+    /// latter has a strictly coarser step frac than the centre grid).
     #[test]
     fn orbit_build_effective_frac_matches_floor_frac() {
         let _lock = FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _globals = TestGlobals;
-        let view = View::new(-0.75, 0.1, 1e-6);
-        let max_iter = view.max_iter();
-        let step_frac = frac_for_scale(view.scale * 2.0);
-        let coord_frac = view.center_re.frac.max(view.center_im.frac).max(step_frac);
-        assert!(step_frac < coord_frac, "test needs a coarser step frac than the centre grid");
-        let mut coarse = ReferenceOrbitN::new();
-        let mut fine = ReferenceOrbitN::new();
-        coarse.build_into(&view.center_re, &view.center_im, max_iter, step_frac);
-        fine.build_into(&view.center_re, &view.center_im, max_iter, coord_frac);
-        assert_eq!(coarse.stored_len(), fine.stored_len());
-        assert_eq!(coarse.wild_from, fine.wild_from);
-        assert_eq!(coarse.period, fine.period);
-        assert_eq!(coarse.cycle_start, fine.cycle_start);
-        assert_eq!(coarse.cycle_len, fine.cycle_len);
-        assert_eq!(coarse.bail_from, fine.bail_from);
-        assert_eq!(coarse.cycle_err.to_bits(), fine.cycle_err.to_bits());
-        let n = coarse.stored_len();
-        assert_eq!(&coarse.zre[..n], &fine.zre[..n], "zre differs across frac grids");
-        assert_eq!(&coarse.zim[..n], &fine.zim[..n], "zim differs across frac grids");
-        let seed_end = SEED_TABLE_CAP.min(n.saturating_sub(1));
-        coarse.ensure_seed(seed_end);
-        fine.ensure_seed(seed_end);
-        assert_eq!(coarse.seed_len(), fine.seed_len());
-        for i in 0..=seed_end {
-            let (cr, ci) = coarse.seed(i);
-            let (fr, fi) = fine.seed(i);
-            assert_eq!(cr.to_bits(), fr.to_bits(), "seed_re[{i}] differs across frac grids");
-            assert_eq!(ci.to_bits(), fi.to_bits(), "seed_im[{i}] differs across frac grids");
+        let mut after20 = View::default();
+        for _ in 0..20 {
+            after20.zoom_at(1.0 / crate::ZOOM_STEP, 353.0, 360.0, 1280, 720);
         }
+        let fixtures: [(&str, View); 11] = [
+            ("initial", View::default()),
+            ("after-20", after20),
+            ("cardioid-boundary", View::new(0.3221, 0.0493, crate::view::BASE_SCALE)),
+            ("spiral-1e-12", View::new(-1.749_438_805_518_34, 6e-16, 1e-12)),
+            ("spiral-1e-18", View::new(-1.749_438_805_518_34, 6e-16, 1e-18)),
+            ("spiral-1e-24", View::new(-1.749_438_805_518_34, 6e-16, 1e-24)),
+            ("period2-bulb-1e-15", View::new(-1.0, 0.0, 1e-15)),
+            ("deep-interior-1e-15", View::new(-0.95, 0.0, 1e-15)),
+            ("misiurewicz", View::new(-0.708_490_620_241_772_8, 0.308_536_586_932_414_65, 1.613_335_761_796_826e-14)),
+            ("report-view", View::new(-0.417_352_316_525_560_6, 0.584_649_171_689_903_8, 4.097_489_301_903_033_7e-16)),
+            ("escaping-reference", View::new(-0.9, 0.3, crate::view::BASE_SCALE)),
+        ];
+        let mut strictly_finer = 0usize;
+        for (label, view) in fixtures {
+            let max_iter = view.max_iter();
+            for (step_label, step) in [("full", view.scale), ("d2", view.scale * 2.0)] {
+                let step_frac = frac_for_scale(step);
+                let coord_frac = view.center_re.frac.max(view.center_im.frac).max(step_frac);
+                if step_frac < coord_frac {
+                    strictly_finer += 1;
+                }
+                let mut coarse = ReferenceOrbitN::new();
+                let mut fine = ReferenceOrbitN::new();
+                coarse.build_into(&view.center_re, &view.center_im, max_iter, step_frac);
+                fine.build_into(&view.center_re, &view.center_im, max_iter, coord_frac);
+                let tag = format!("{label}/{step_label} (step_frac {step_frac}, coord_frac {coord_frac})");
+                assert_eq!(coarse.stored_len(), fine.stored_len(), "{tag}: stored_len");
+                assert_eq!(coarse.wild_from, fine.wild_from, "{tag}: wild_from");
+                assert_eq!(coarse.period, fine.period, "{tag}: period");
+                assert_eq!(coarse.cycle_start, fine.cycle_start, "{tag}: cycle_start");
+                assert_eq!(coarse.cycle_len, fine.cycle_len, "{tag}: cycle_len");
+                assert_eq!(coarse.bail_from, fine.bail_from, "{tag}: bail_from");
+                assert_eq!(coarse.cycle_err.to_bits(), fine.cycle_err.to_bits(), "{tag}: cycle_err");
+                let n = coarse.stored_len();
+                for i in 0..n {
+                    assert_eq!(coarse.z_re(i).to_bits(), fine.z_re(i).to_bits(), "{tag}: zre[{i}]");
+                    assert_eq!(coarse.z_im(i).to_bits(), fine.z_im(i).to_bits(), "{tag}: zim[{i}]");
+                }
+                let seed_end = SEED_TABLE_CAP.min(n.saturating_sub(1));
+                coarse.ensure_seed(seed_end);
+                fine.ensure_seed(seed_end);
+                assert_eq!(coarse.seed_len(), fine.seed_len(), "{tag}: seed_len");
+                for i in 0..=seed_end {
+                    let (cr, ci) = coarse.seed(i);
+                    let (fr, fi) = fine.seed(i);
+                    assert_eq!(cr.to_bits(), fr.to_bits(), "{tag}: seed_re[{i}]");
+                    assert_eq!(ci.to_bits(), fi.to_bits(), "{tag}: seed_im[{i}]");
+                }
+            }
+        }
+        assert!(strictly_finer >= 11, "expected the d=2 steps to exercise a coarser grid");
     }
 
     /// Active drag-blit geometry coverage for odd framebuffers and 1-pixel
