@@ -5,10 +5,12 @@
 //! stored at f64 precision for the per-pixel delta loop, with the `wild_from`
 //! trust-limit crossover into exact fixed-point. Two differences:
 //!
-//! - **Zero allocation.** The math runs on [`FxN`] (stack, `Copy`), and the
-//!   four storage `Vec`s are grown in place by [`ReferenceOrbitN::build_into`]
-//!   so consecutive frames reuse their capacity — the app's worker owns one
-//!   per thread. Only the used prefix is overwritten per frame.
+//! - **Buffer reuse.** The math runs on [`FxN`] (stack, `Copy`), and the
+//!   two orbit storage `Vec`s are grown in place by
+//!   [`ReferenceOrbitN::build_into`] so consecutive frames reuse their
+//!   capacity — the app's worker owns one per thread. Only the used prefix
+//!   is overwritten per frame. The series-approximation seed table is a
+//!   lazy, capped cache filled on first SA use, not during the build.
 //! - **Cycle truncation.** When the centre's orbit settles onto a short cycle
 //!   (view centre in the interior of the set), the cycle is detected *during*
 //!   the build — the new point is compared against the stored points `p` and
@@ -151,44 +153,34 @@ impl BlaTable {
     pub fn build(&mut self, reference: &ReferenceOrbitN, plain_end: u32, eps: f64, dmax: f64) {
         // The build reads the orbit's raw storage — the wrap is the
         // accessors' semantics, and the fields are reachable in-module.
-        self.build_slices(
-            &reference.zre,
-            &reference.zim,
-            &reference.zre2,
-            &reference.zim2,
-            plain_end,
-            eps,
-            dmax,
-        )
+        self.build_slices(&reference.zre, &reference.zim, plain_end, eps, dmax)
     }
 
-    /// The build proper, over the two raw doubled-point storages:
-    /// `zre2[i] + i·zim2` is step `i`'s multiplier. (`ReferenceOrbitN::
-    /// build_bla` reaches its own fields this way to satisfy the borrow
-    /// checker; the wrapped accessors read the same storage for the
-    /// plain-range indices BLA uses — the build stops at `plain_end`,
-    /// under `wild_from` or the budget, where stored and wrapped agree.)
-    #[allow(clippy::too_many_arguments)]
+    /// The build proper, over the raw orbit storage: step `i`'s multiplier
+    /// is `2·(zre[i] + i·zim[i])`, computed on demand with the same f64
+    /// multiply the loop uses. (`ReferenceOrbitN::build_bla` reaches its own
+    /// fields this way to satisfy the borrow checker; the wrapped accessors
+    /// read the same storage for the plain-range indices BLA uses — the
+    /// build stops at `plain_end`, under `wild_from` or the budget, where
+    /// stored and wrapped agree.)
     fn build_slices(
         &mut self,
         zre: &[f64],
         zim: &[f64],
-        zre2: &[f64],
-        zim2: &[f64],
         plain_end: u32,
         eps: f64,
         dmax: f64,
     ) {
         self.levels.clear();
         const EPS: f64 = f64::EPSILON;
-        let n = (plain_end as usize).min(zre.len().saturating_sub(1)).min(zre2.len());
+        let n = (plain_end as usize).min(zre.len().saturating_sub(1));
         if n == 0 {
             return;
         }
         let mut level: Vec<Blk> = Vec::with_capacity(n);
         for i in 0..n {
-            let ar = zre2[i];
-            let ai = zim2[i];
+            let ar = 2.0 * zre[i];
+            let ai = 2.0 * zim[i];
             let amag = (ar * ar + ai * ai).sqrt();
             let r = eps * amag;
             let rr = zre[i + 1];
@@ -298,6 +290,11 @@ impl BlaTable {
     }
 }
 
+/// Largest index cached by [`ReferenceOrbitN::ensure_seed`] / the largest
+/// skip production `sa_skip` / `setup_seed` can request (entries
+/// `0..=SEED_TABLE_CAP`, at most 513 values).
+pub(crate) const SEED_TABLE_CAP: usize = 512;
+
 /// One reference orbit, precomputed per rendered frame.
 ///
 /// Storage holds `stored_len()` points; indices at or past `cycle_start`
@@ -311,19 +308,20 @@ pub struct ReferenceOrbitN {
     /// orbit. On a truncated build this holds prefix + one period only.
     pub zre: Vec<f64>,
     pub zim: Vec<f64>,
-    /// `2·R_n` — the delta loop needs `2·R` every step, so it is folded in
-    /// here instead of paid per pixel per iteration.
-    pub zre2: Vec<f64>,
-    pub zim2: Vec<f64>,
-    /// The series-approximation seed table: `B̂_n`, the linear-composition
-    /// coefficient with `B̂_0 = 0` and `B̂_{n+1} = 2R_n·B̂_n + 1`, so that a
-    /// pixel whose delta starts at 0 has `δ_n ≈ B̂_n·dc` for as long as the
-    /// orbit stays in the linear regime (the δ² terms negligible). Seeding
-    /// a pixel at step `n` with `B̂_n·dc` skips the leading `n` iterations —
-    /// exact while the regime holds; [`crate::shade::sa_skip`] picks `n`
-    /// from a probe grid. Built alongside the orbit (one complex
-    /// multiply-add per step); valid for every `n` the build filled, which
-    /// covers any skip the frame can take.
+    /// Lazy series-approximation seed table cache: `B̂_n`, the linear-
+    /// composition coefficient with `B̂_0 = 0` and
+    /// `B̂_{n+1} = 2R_n·B̂_n + 1`, so that a pixel whose delta starts at 0 has
+    /// `δ_n ≈ B̂_n·dc` for as long as the orbit stays in the linear regime
+    /// (the δ² terms negligible). Seeding a pixel at step `n` with `B̂_n·dc`
+    /// skips the leading `n` iterations — exact while the regime holds;
+    /// [`crate::shade::sa_skip`] picks `n` from a probe grid.
+    ///
+    /// The cache is cleared by every [`build_into`](Self::build_into) and
+    /// filled on demand by [`ensure_seed`](Self::ensure_seed) up to at most
+    /// [`SEED_TABLE_CAP`] (513 entries); empty when the frame never uses
+    /// SA (direct/periodic/SA-off). [`seed`](Self::seed) also computes a
+    /// requested entry on demand without caching when it lies past the
+    /// cached prefix.
     pub seed_re: Vec<f64>,
     pub seed_im: Vec<f64>,
     /// First step with `|R_n|² > MAX_R2`, or `steps` if the orbit stays tame.
@@ -378,11 +376,13 @@ impl ReferenceOrbitN {
     /// storing each point as f64 for the delta loop. `frac` is the
     /// coordinate grid for this frame (see [`crate::fxn::frac_for_scale`]).
     ///
-    /// The four storage buffers grow to fit `max_iter + 1` but are never
+    /// The orbit storage buffers grow to fit `max_iter + 1` but are never
     /// shrunk or re-zeroed: only the used prefix is written, so back-to-back
-    /// frames on one orbit reuse their allocation. Stops early on the trust
-    /// limit ([`wild_from`](Self::wild_from)) or on a detected cycle
-    /// ([`period`](Self::period) / [`cycle_start`](Self::cycle_start)).
+    /// frames on one orbit reuse their allocation. The lazy seed table cache
+    /// is cleared (its capacity is kept; it is refilled on demand by SA).
+    /// Stops early on the trust limit ([`wild_from`](Self::wild_from)) or on
+    /// a detected cycle ([`period`](Self::period) /
+    /// [`cycle_start`](Self::cycle_start)).
     pub fn build_into(&mut self, center_re: &FxN, center_im: &FxN, max_iter: u32, frac: u32) {
         self.build_impl::<true>(center_re, center_im, max_iter, frac);
     }
@@ -407,16 +407,12 @@ impl ReferenceOrbitN {
         if self.zre.len() < steps {
             self.zre.resize(steps, 0.0);
             self.zim.resize(steps, 0.0);
-            self.zre2.resize(steps, 0.0);
-            self.zim2.resize(steps, 0.0);
-            self.seed_re.resize(steps, 0.0);
-            self.seed_im.resize(steps, 0.0);
         }
+        // The lazy seed cache starts empty on every build (its capacity is
+        // reused; stale entries from a longer previous orbit are gone).
+        self.seed_re.clear();
+        self.seed_im.clear();
         self.steps = steps;
-        // The seed table starts from B̂_0 = 0 on every build (the buffers
-        // may hold a longer previous orbit's tail).
-        self.seed_re[0] = 0.0;
-        self.seed_im[0] = 0.0;
 
         // The centre may sit on a finer grid than this frame needs; shifting
         // it up is exact, so the orbit starts from the exact centre value.
@@ -447,18 +443,8 @@ impl ReferenceOrbitN {
             let zi = zy.to_f64();
             self.zre[n] = zr;
             self.zim[n] = zi;
-            self.zre2[n] = 2.0 * zr;
-            self.zim2[n] = 2.0 * zi;
             if self.bail_from == u32::MAX && zr * zr + zi * zi > crate::shade::BAIL_SQUARED {
                 self.bail_from = n as u32;
-            }
-            // B̂_{n+1} = 2R_n·B̂_n + 1 — the seed table rides the build.
-            // (The last step's successor would fall off the buffer; the
-            // break below makes it unreachable anyway.)
-            if n + 1 < steps {
-                let (br, bi) = (self.seed_re[n], self.seed_im[n]);
-                self.seed_re[n + 1] = self.zre2[n] * br - self.zim2[n] * bi + 1.0;
-                self.seed_im[n + 1] = self.zre2[n] * bi + self.zim2[n] * br;
             }
             if n == max_iter as usize {
                 break; // R_max_iter is never read by the pixel loop
@@ -627,27 +613,69 @@ impl ReferenceOrbitN {
         self.zim[self.wrap(i)]
     }
 
-    /// `2·R_i` for any logical step, wrapping past the cycle start — the
-    /// delta loop reads these every iteration, so they get the same wrap
-    /// as the points themselves.
-    #[inline]
-    pub fn z_re2(&self, i: usize) -> f64 {
-        self.zre2[self.wrap(i)]
+    /// Lazily fill the seed-table cache through `max_index` (clamped to
+    /// [`SEED_TABLE_CAP`] and the stored orbit prefix, so at most 513
+    /// entries are cached). Uses the exact recurrence
+    /// `B̂_{n+1} = 2R_n·B̂_n + 1` with `2.0 * z_re/z_im` on demand, in the
+    /// same order and with the same f64 operations the build used. No-op for
+    /// an empty orbit; rebuilds clear the cache first.
+    pub fn ensure_seed(&mut self, max_index: usize) {
+        let stored = self.stored_len();
+        if stored == 0 {
+            return;
+        }
+        let end = max_index.min(SEED_TABLE_CAP).min(stored - 1);
+        if self.seed_re.is_empty() {
+            self.seed_re.push(0.0);
+            self.seed_im.push(0.0);
+        }
+        while self.seed_re.len() <= end {
+            let n = self.seed_re.len() - 1;
+            let (br, bi) = (self.seed_re[n], self.seed_im[n]);
+            let zr = self.zre[n];
+            let zi = self.zim[n];
+            let rr2 = 2.0 * zr;
+            let ri2 = 2.0 * zi;
+            let nr = rr2 * br - ri2 * bi + 1.0;
+            let ni = rr2 * bi + ri2 * br;
+            self.seed_re.push(nr);
+            self.seed_im.push(ni);
+        }
     }
 
-    /// Imaginary part of [`z_re2`](Self::z_re2).
-    #[inline]
-    pub fn z_im2(&self, i: usize) -> f64 {
-        self.zim2[self.wrap(i)]
+    /// Number of cached seed-table entries (0 before the first
+    /// [`ensure_seed`](Self::ensure_seed); at most `SEED_TABLE_CAP + 1`).
+    pub fn seed_len(&self) -> usize {
+        self.seed_re.len()
     }
 
     /// The seed-table coefficient `B̂_i` — a pixel seeded with `B̂_i·dc`
     /// starts its delta iteration at step `i` (see the `seed_re` field).
     /// No cycle wrap: seeds are only taken below the trust limit, on
-    /// non-periodic references.
+    /// non-periodic references. Uses the lazily cached prefix; a request
+    /// past it is computed on demand from the stored orbit (still bitwise
+    /// identical) without growing the cache.
     #[inline]
     pub fn seed(&self, i: usize) -> (f64, f64) {
-        (self.seed_re[i], self.seed_im[i])
+        if let (Some(&r), Some(&im)) = (self.seed_re.get(i), self.seed_im.get(i)) {
+            return (r, im);
+        }
+        let stored = self.stored_len();
+        assert!(
+            i < stored,
+            "seed index {i} past stored orbit prefix (stored {stored})",
+        );
+        let mut br = 0.0f64;
+        let mut bi = 0.0f64;
+        for n in 0..i {
+            let rr2 = 2.0 * self.zre[n];
+            let ri2 = 2.0 * self.zim[n];
+            let nr = rr2 * br - ri2 * bi + 1.0;
+            let ni = rr2 * bi + ri2 * br;
+            br = nr;
+            bi = ni;
+        }
+        (br, bi)
     }
 
     /// The frame's BLA table (see [`BlaTable`]); levels empty when the
@@ -663,8 +691,8 @@ impl ReferenceOrbitN {
     /// the wrapped accessors, so it stops where the stored orbit does.
     pub fn build_bla(&mut self, plain_end: u32, eps: f64, dmax: f64) {
         // Split borrow: the table is a field of the orbit it's built from.
-        let Self { bla, zre, zim, zre2, zim2, .. } = self;
-        bla.build_slices(zre, zim, zre2, zim2, plain_end, eps, dmax);
+        let Self { bla, zre, zim, .. } = self;
+        bla.build_slices(zre, zim, plain_end, eps, dmax);
     }
 }
 
@@ -914,6 +942,90 @@ mod tests {
         assert!(r.stored_len() < r.steps);
     }
 
+    fn reference_seed(r: &ReferenceOrbitN, i: usize) -> (f64, f64) {
+        let mut br = 0.0f64;
+        let mut bi = 0.0f64;
+        for n in 0..i {
+            let rr2 = 2.0 * r.zre[n];
+            let ri2 = 2.0 * r.zim[n];
+            let nr = rr2 * br - ri2 * bi + 1.0;
+            let ni = rr2 * bi + ri2 * br;
+            br = nr;
+            bi = ni;
+        }
+        (br, bi)
+    }
+
+    #[test]
+    fn seed_table_is_lazy_capped_and_bit_identical() {
+        let mut r = build_fx(-2.0, 0.0, 600);
+        assert_eq!(r.stored_len(), 601);
+        assert_eq!(r.seed_len(), 0, "build must not precompute the seed table");
+
+        r.ensure_seed(700);
+        assert_eq!(r.seed_len(), SEED_TABLE_CAP + 1, "cache must cap at 513 entries");
+        for i in 0..=SEED_TABLE_CAP {
+            let got = r.seed(i);
+            let want = reference_seed(&r, i);
+            assert_eq!(got.0.to_bits(), want.0.to_bits(), "seed_re[{i}] bits");
+            assert_eq!(got.1.to_bits(), want.1.to_bits(), "seed_im[{i}] bits");
+        }
+        // Past the cap, seed(i) still returns exact on-demand values without
+        // growing the cache.
+        let (r600, i600) = r.seed(600);
+        let want = reference_seed(&r, 600);
+        assert_eq!(r600.to_bits(), want.0.to_bits());
+        assert_eq!(i600.to_bits(), want.1.to_bits());
+        assert_eq!(r.seed_len(), SEED_TABLE_CAP + 1);
+
+        // Rebuild clears the cache; an escaping orbit only fills its stored
+        // prefix.
+        r.build_into(&FxN::from_f64(0.5, TEST_FRAC), &FxN::from_f64(0.0, TEST_FRAC), 100, TEST_FRAC);
+        assert_eq!(r.seed_len(), 0, "rebuild must invalidate the seed cache");
+        r.ensure_seed(usize::MAX);
+        assert_eq!(r.seed_len(), r.stored_len().min(SEED_TABLE_CAP + 1));
+        assert!(r.seed_len() <= SEED_TABLE_CAP + 1);
+        for i in 0..r.seed_len() {
+            let got = r.seed(i);
+            let want = reference_seed(&r, i);
+            assert_eq!(got.0.to_bits(), want.0.to_bits());
+            assert_eq!(got.1.to_bits(), want.1.to_bits());
+        }
+
+        // Empty/short orbits are safe; a fresh orbit's ensure is a no-op.
+        let mut empty = ReferenceOrbitN::new();
+        empty.ensure_seed(512);
+        assert_eq!(empty.seed_len(), 0);
+        let mut one = ReferenceOrbitN::new();
+        one.ensure_seed(0);
+        assert_eq!(one.seed_len(), 0);
+        one.build_into(
+            &FxN::from_f64(-0.6, TEST_FRAC),
+            &FxN::from_f64(0.0, TEST_FRAC),
+            0,
+            TEST_FRAC,
+        );
+        one.ensure_seed(10);
+        assert_eq!(one.seed_len(), 1);
+        assert_eq!(one.seed(0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn bla_level0_multipliers_are_exact_doubled_orbit() {
+        let c_re = FxN::from_f64(-0.75, TEST_FRAC);
+        let c_im = FxN::from_f64(0.1, TEST_FRAC);
+        let mut r = ReferenceOrbitN::new();
+        r.build_into(&c_re, &c_im, 400, TEST_FRAC);
+        let pe = 300u32;
+        let mut t = BlaTable::default();
+        t.build(&r, pe, 2f64.powi(-24), 1e-9);
+        assert!(!t.levels().is_empty());
+        for (i, b) in t.levels()[0].iter().enumerate() {
+            assert_eq!(b.ar.to_bits(), (2.0 * r.z_re(i)).to_bits(), "ar[{i}] bits");
+            assert_eq!(b.ai.to_bits(), (2.0 * r.z_im(i)).to_bits(), "ai[{i}] bits");
+        }
+    }
+
     /// Measurement for the step-2 run log, re-cut at the step-9 v1 removal:
     /// deep interior frame (`View::new(-0.95, 0.0, 1e-15)`), the full
     /// untruncated build vs the truncated build the renderer actually uses,
@@ -1016,8 +1128,8 @@ mod tests {
                 let mut br = 0.0f64;
                 let mut bi = 0.0f64;
                 for s in (idx * len)..(idx + 1) * len {
-                    let xr = r.z_re2(s);
-                    let xi = r.z_im2(s);
+                    let xr = 2.0 * r.z_re(s);
+                    let xi = 2.0 * r.z_im(s);
                     let (nr, ni) = (xr * ar - xi * ai, xr * ai + xi * ar);
                     let (pr, pi) = (xr * br - xi * bi + 1.0, xr * bi + xi * br);
                     ar = nr;

@@ -34,7 +34,7 @@ use rayon::prelude::*;
 use crate::view::{View, BASE_SCALE};
 use crate::palette::Palette;
 use crate::fxn::{frac_for_scale, FxN, MUL_LIMBS};
-use crate::orbit::ReferenceOrbitN;
+use crate::orbit::{ReferenceOrbitN, SEED_TABLE_CAP};
 use crate::orbit::PERIOD_TOL2;
 
 /// Pixel-outcome counters for the perturbed path (diagnostics), aggregated
@@ -508,7 +508,11 @@ fn perturbed_sn(reference: &ReferenceOrbitN, dcx: f64, dcy: f64, max_iter: u32) 
 fn escape_window(samples: &mut [f64]) -> Option<(f64, f64)> {
     /// Decisive escaped samples a frame needs before its window is trusted.
     const MIN_SAMPLES: usize = 32;
-    samples.sort_by(f64::total_cmp);
+    // Samples are finite escape counts; total_cmp is a total order, so the
+    // unstable sort yields the same sorted multiset and percentiles without
+    // the stable sort's temporary allocation.
+    debug_assert!(samples.iter().all(|v| v.is_finite()));
+    samples.sort_unstable_by(f64::total_cmp);
     let n = samples.len();
     if n < MIN_SAMPLES {
         return None;
@@ -1241,7 +1245,7 @@ fn render_impl(
     } else {
         seed_rebuilt = true;
         let setup = {
-            let reference: &ReferenceOrbitN = orbit;
+            let reference: &mut ReferenceOrbitN = orbit;
             let t_probe = if collect { Some(std::time::Instant::now()) } else { None };
             let requested_skip =
                 if !direct && override_skip != u32::MAX && reference.period.is_none() {
@@ -2078,8 +2082,8 @@ fn estimate_escape(reference: &ReferenceOrbitN, dcx: f64, dcy: f64, plain_end: u
         if zr * zr + zi * zi > BAIL_SQUARED {
             return iter;
         }
-        let rr2 = reference.z_re2(i);
-        let ri2 = reference.z_im2(i);
+        let rr2 = 2.0 * reference.z_re(i);
+        let ri2 = 2.0 * reference.z_im(i);
         let ndre = rr2 * dre - ri2 * dzi + dre * dre - dzi * dzi + dcx;
         let ndzi = rr2 * dzi + ri2 * dre + (dre + dre) * dzi + dcy;
         dre = ndre;
@@ -2105,7 +2109,7 @@ fn estimate_escape(reference: &ReferenceOrbitN, dcx: f64, dcy: f64, plain_end: u
 /// the min-event's escape side and the growth cap decide; the margin is
 /// the one lever that moves, and it ships untrimmed.
 const SA_PROBE_GRID: usize = 8;
-const SA_PROBE_CAP: u32 = 512;
+const SA_PROBE_CAP: u32 = SEED_TABLE_CAP as u32;
 const SA_LIN_TOL2: f64 = 1e-10;
 const SA_MIN_SKIP: u32 = 8;
 /// The margin the min-event keeps for the un-probed pixels between
@@ -2166,36 +2170,18 @@ fn sa_bmax(step: f64) -> f64 {
     }
 }
 
-/// How many leading iterations a pixel seeded with `B̂_s·dc` can start
-/// past, for this frame: the most conservative probe's first-event step
-/// (see the constants), 0 when the frame can't pay. Only called for
-/// non-direct, non-periodic frames — the seed composes through the
-/// reference's trusted range, and periodic references retire their
-/// interior mass through the ring buffer instead.
-fn sa_skip(reference: &ReferenceOrbitN, width: u32, height: u32, step: f64, max_iter: u32) -> u32 {
-    if width < SA_PROBE_GRID as u32 || height < SA_PROBE_GRID as u32 {
-        return 0;
-    }
-    // The three re-sweep constants, read once per frame (the overrides the
-    // setters install, or the defaults — see `sa_resweep`).
-    let tol2_bits = SA_LIN_TOL2_OVERRIDE.load(Ordering::Relaxed);
-    let lin_tol2 = if tol2_bits == u64::MAX {
-        SA_LIN_TOL2
-    } else {
-        f64::from_bits(tol2_bits)
-    };
-    let margin_bits = SA_MARGIN_OVERRIDE.load(Ordering::Relaxed);
-    let (mnum, mden) = if margin_bits == 0 {
-        SA_MARGIN
-    } else {
-        ((margin_bits >> 32) as u32, (margin_bits & 0xFFFF_FFFF) as u32)
-    };
-    let bmax_bits = SA_BMAX_OVERRIDE.load(Ordering::Relaxed);
-    let bmax = if bmax_bits == u64::MAX {
-        sa_bmax(step)
-    } else {
-        f64::from_bits(bmax_bits)
-    };
+/// The probe-grid half of [`sa_skip`]: walk the 8×8 grid, returning the
+/// conservative minimum first-event step `best` and the reference's
+/// `plain_end` trust limit. `lin_tol2` is the resolved linear-regime exit
+/// tolerance.
+fn sa_probe_best(
+    reference: &ReferenceOrbitN,
+    width: u32,
+    height: u32,
+    step: f64,
+    max_iter: u32,
+    lin_tol2: f64,
+) -> (u32, u32) {
     // The probe walks the reference's own stored prefix: past the trust
     // limit (`plain_end`) the storage holds the previous frame's orbit.
     let plain_end = if reference.wild_from <= max_iter {
@@ -2230,8 +2216,8 @@ fn sa_skip(reference: &ReferenceOrbitN, width: u32, height: u32, step: f64, max_
                     sk = i;
                     break;
                 }
-                let rr2 = reference.z_re2(j);
-                let ri2 = reference.z_im2(j);
+                let rr2 = 2.0 * reference.z_re(j);
+                let ri2 = 2.0 * reference.z_im(j);
                 let ndre = rr2 * dre - ri2 * dzi + dre * dre - dzi * dzi + dcx;
                 let ndzi = rr2 * dzi + ri2 * dre + (dre + dre) * dzi + dcy;
                 dre = ndre;
@@ -2244,11 +2230,63 @@ fn sa_skip(reference: &ReferenceOrbitN, width: u32, height: u32, step: f64, max_
             best = best.min(sk);
         }
     }
+    (best, plain_end)
+}
+
+/// How many leading iterations a pixel seeded with `B̂_s·dc` can start
+/// past, for this frame: the most conservative probe's first-event step
+/// (see the constants), 0 when the frame can't pay. Only called for
+/// non-direct, non-periodic frames — the seed composes through the
+/// reference's trusted range, and periodic references retire their
+/// interior mass through the ring buffer instead.
+fn sa_skip(reference: &mut ReferenceOrbitN, width: u32, height: u32, step: f64, max_iter: u32) -> u32 {
+    if width < SA_PROBE_GRID as u32 || height < SA_PROBE_GRID as u32 {
+        return 0;
+    }
+    // The three re-sweep constants, read once per frame (the overrides the
+    // setters install, or the defaults — see `sa_resweep`).
+    let tol2_bits = SA_LIN_TOL2_OVERRIDE.load(Ordering::Relaxed);
+    let lin_tol2 = if tol2_bits == u64::MAX {
+        SA_LIN_TOL2
+    } else {
+        f64::from_bits(tol2_bits)
+    };
+    let margin_bits = SA_MARGIN_OVERRIDE.load(Ordering::Relaxed);
+    let (mnum, mden) = if margin_bits == 0 {
+        SA_MARGIN
+    } else {
+        ((margin_bits >> 32) as u32, (margin_bits & 0xFFFF_FFFF) as u32)
+    };
+    let bmax_bits = SA_BMAX_OVERRIDE.load(Ordering::Relaxed);
+    let bmax = if bmax_bits == u64::MAX {
+        sa_bmax(step)
+    } else {
+        f64::from_bits(bmax_bits)
+    };
+    let (best, plain_end) = sa_probe_best(reference, width, height, step, max_iter, lin_tol2);
     // Clamp below the trust limit (the seed composes through R_0..R_{s−1},
     // all trusted below `wild_from`), the budget, and the seed table's
-    // growth cap (see [`SA_BMAX`]), then the margin.
+    // growth cap (see [`SA_BMAX`]), then the margin. The result can only
+    // fall as `bbound` falls (s = min(best, plain_end, bbound)·mnum/mden)
+    // and the scan reads seed entries in ascending order, stopping at the
+    // first |B̂|² > bmax²: entries past `limit = best.min(plain_end)` can
+    // never lower min(best, plain_end, bbound), and a crossing past `limit`
+    // leaves min = limit either way. If even the largest possible bbound
+    // (limit) cannot reach SA_MIN_SKIP, return 0 before touching the seed
+    // table. checked_mul keeps the early exit conservative under overrides
+    // that would overflow the u32 formula's product.
+    let limit = best.min(plain_end);
+    if limit == 0 {
+        return 0;
+    }
+    if let Some(prod) = limit.checked_mul(mnum) {
+        if prod / mden < SA_MIN_SKIP {
+            return 0;
+        }
+    }
+    reference.ensure_seed(limit as usize);
     let mut bbound = 0u32;
-    for n in 1..=plain_end {
+    for n in 1..=limit {
         let (br, bi) = reference.seed(n as usize);
         if br * br + bi * bi > bmax * bmax {
             break;
@@ -2458,7 +2496,7 @@ pub(crate) fn reference_force_last(reference: &ReferenceOrbitN) -> usize {
 /// and the scalar error constants at that skip.
 #[allow(clippy::too_many_arguments)]
 fn setup_seed(
-    reference: &ReferenceOrbitN,
+    reference: &mut ReferenceOrbitN,
     base_requested: u32,
     max_iter: u32,
     dmax_l1: f64,
@@ -2470,9 +2508,10 @@ fn setup_seed(
     if base_requested == 0 || reference.period.is_some() || dmax_l1 <= 0.0 || dmax_l1.is_nan() {
         return (0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     }
-    let stored = reference.zre.len().min(reference.seed_re.len());
     let force_last = reference_force_last(reference);
-    let mut limit = 512usize.min(max_iter as usize).min(stored.saturating_sub(1));
+    let mut limit = SEED_TABLE_CAP
+        .min(max_iter as usize)
+        .min(reference.stored_len().saturating_sub(1));
     if force_last != usize::MAX {
         limit = limit.min(force_last);
     }
@@ -2483,6 +2522,7 @@ fn setup_seed(
     if !allow_extend {
         limit = base_eff;
     }
+    reference.ensure_seed(limit);
     let mut berr = 0.0f64;
     let mut enl = 0.0f64;
     let mut best = (0u32, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
@@ -2490,8 +2530,7 @@ fn setup_seed(
     for n in 0..=limit {
         let rmag = reference.zre[n].hypot(reference.zim[n]);
         let rerr = 0.5 * EPS * rmag;
-        let sre = reference.seed_re[n];
-        let sim = reference.seed_im[n];
+        let (sre, sim) = reference.seed(n);
         let bmag = sre.hypot(sim);
         let lmax = (bmag + berr) * dmax_l1;
         if n > 0 && bmag > 0.0 {
@@ -3110,6 +3149,193 @@ mod tests {
         assert!(near > 0.99, "only {:.4}% of pixels near", near * 100.0);
     }
 
+    #[test]
+    fn lazy_seed_work_is_skipped_for_sa_off_periodic_and_direct() {
+        let _lock = FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _globals = TestGlobals;
+        use rayon::ThreadPoolBuilder;
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let (w, h) = (24u32, 24u32);
+        let mut orbit = ReferenceOrbitN::new();
+        let mut buf = vec![0u32; (w * h) as usize];
+        let deep = View::new(-1.749_438_805_518_34, 6e-16, 1e-12);
+
+        // SA off on a non-periodic deep frame: no seed table.
+        set_sa_skip(false);
+        render_extents_in(&pool, &mut orbit, &deep, deep.scale, w, h, &mut buf);
+        assert!(orbit.period.is_none());
+        assert_eq!(orbit.seed_len(), 0, "SA-off orbit built a seed table");
+
+        // SA on but a periodic reference: seed table skipped.
+        set_sa_skip(true);
+        let periodic = View::default();
+        render_extents_in(&pool, &mut orbit, &periodic, periodic.scale, w, h, &mut buf);
+        assert!(orbit.period.is_some(), "default view must truncate to a cycle");
+        assert_eq!(orbit.seed_len(), 0, "periodic orbit built a seed table");
+
+        // Direct path (step below F64_DELTA_FLOOR): no seed table. A shallow
+        // escaping view keeps the 8x8 fixed-point direct pixels cheap.
+        let direct_view = View::new(0.5, 0.0, BASE_SCALE);
+        let mut small = vec![0u32; 8 * 8];
+        render_extents_in(&pool, &mut orbit, &direct_view, 1e-306, 8, 8, &mut small);
+        assert_eq!(orbit.seed_len(), 0, "direct frame built a seed table");
+
+        // A normal SA-on non-periodic frame fills a capped lazy table.
+        render_extents_in(&pool, &mut orbit, &deep, deep.scale, w, h, &mut buf);
+        let len = orbit.seed_len();
+        assert!(len > 0, "SA frame did not fill the seed table");
+        assert!(len <= SEED_TABLE_CAP + 1, "seed table exceeded the cap: {len}");
+    }
+
+    /// Test-only reconstruction of the old unbounded `sa_skip` decision
+    /// path: full `1..=plain_end` `|B̂|` scan via an independent recurrence
+    /// over the stored orbit, then the same clamped/margin/remain formula.
+    fn sa_skip_full_reference(
+        reference: &ReferenceOrbitN,
+        width: u32,
+        height: u32,
+        step: f64,
+        max_iter: u32,
+        lin_tol2: f64,
+        bmax: f64,
+        margin: (u32, u32),
+    ) -> u32 {
+        let (best, plain_end) =
+            sa_probe_best(reference, width, height, step, max_iter, lin_tol2);
+        let mut bbound = 0u32;
+        let mut br = 0.0f64;
+        let mut bi = 0.0f64;
+        for n in 1..=plain_end {
+            let rr2 = 2.0 * reference.zre[(n - 1) as usize];
+            let ri2 = 2.0 * reference.zim[(n - 1) as usize];
+            let nr = rr2 * br - ri2 * bi + 1.0;
+            let ni = rr2 * bi + ri2 * br;
+            br = nr;
+            bi = ni;
+            if br * br + bi * bi > bmax * bmax {
+                break;
+            }
+            bbound = n;
+        }
+        let (mnum, mden) = margin;
+        let s = best.min(plain_end).min(bbound) * mnum / mden;
+        if s < SA_MIN_SKIP {
+            return 0;
+        }
+        if plain_end > s && plain_end - s > SA_REMAIN_MAX {
+            return 0;
+        }
+        s
+    }
+
+    #[test]
+    fn sa_skip_bounded_scan_matches_full_scan_under_pinned_overrides() {
+        let _lock = FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _globals = TestGlobals;
+        let mut after20 = View::default();
+        for _ in 0..20 {
+            after20.zoom_at(1.0 / 1.3, 353.0, 360.0, 1280, 720);
+        }
+        let views = [
+            View::new(-1.749_438_805_518_34, 6e-16, 1e-12),
+            View::new(-1.749_438_805_518_34, 6e-16, 1e-18),
+            View::new(-1.749_438_805_518_34, 6e-16, 1e-24),
+            View::new(0.3221, 0.0493, BASE_SCALE),
+            after20,
+        ];
+        let cells: [(Option<f64>, Option<(u32, u32)>, Option<f64>); 11] = [
+            (None, None, None),
+            (Some(SA_BMAX), None, None),
+            (Some(SA_DEEP_BMAX), None, None),
+            (Some(0.5), None, None),
+            (Some(1.0e3), None, None),
+            (None, Some(SA_MARGIN), None),
+            (None, Some((19, 20)), None),
+            (None, Some((10, 20)), None),
+            (None, Some((1, 20)), None),
+            (None, None, Some(1.0e-6)),
+            (None, None, Some(1.0e-14)),
+        ];
+        let (w, h) = (96u32, 96u32);
+        for view in &views {
+            let max_iter = view.max_iter();
+            let mut orbit = ReferenceOrbitN::new();
+            orbit.build_into(
+                &view.center_re,
+                &view.center_im,
+                max_iter,
+                frac_for_scale(view.scale),
+            );
+            for &(bmax_ov, margin_ov, tol_ov) in &cells {
+                set_sa_bmax(bmax_ov);
+                set_sa_margin(margin_ov);
+                set_sa_lin_tol2(tol_ov);
+                let got = sa_skip(&mut orbit, w, h, view.scale, max_iter);
+                set_sa_bmax(None);
+                set_sa_margin(None);
+                set_sa_lin_tol2(None);
+                let bmax = bmax_ov.unwrap_or_else(|| sa_bmax(view.scale));
+                let margin = margin_ov.unwrap_or(SA_MARGIN);
+                let tol = tol_ov.unwrap_or(SA_LIN_TOL2);
+                let want = sa_skip_full_reference(
+                    &orbit, w, h, view.scale, max_iter, tol, bmax, margin,
+                );
+                assert_eq!(
+                    got, want,
+                    "bounded sa_skip drifted at scale {} bmax {:?} margin {:?} tol {:?}",
+                    view.scale, bmax_ov, margin_ov, tol_ov,
+                );
+            }
+            set_sa_bmax(None);
+            set_sa_margin(None);
+            set_sa_lin_tol2(None);
+        }
+    }
+
+    #[test]
+    fn sa_skip_pinned_overrides_and_cap_behaviour() {
+        let _lock = FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _globals = TestGlobals;
+        let (w, h) = (1280u32, 720u32);
+        let mut buf = vec![0u32; (w * h) as usize];
+        // Default full-size rendered skips from the committed baseline
+        // manifest (the probe's requested skip after setup_seed's extension).
+        for (v, want) in [
+            (View::new(-1.749_438_805_518_34, 6e-16, 1e-12), 56u32),
+            (View::new(-1.749_438_805_518_34, 6e-16, 1e-18), 79u32),
+            (View::new(-1.749_438_805_518_34, 6e-16, 1e-24), 149u32),
+        ] {
+            let meta = render(&v, w, h, &mut buf);
+            assert_eq!(meta.seed_skip, want, "pinned default skip drifted at scale {}", v.scale);
+            let mut orbit = ReferenceOrbitN::new();
+            orbit.build_into(&v.center_re, &v.center_im, v.max_iter(), frac_for_scale(v.scale));
+            let probe_skip = sa_skip(&mut orbit, w, h, v.scale, v.max_iter());
+            assert!(probe_skip > 0 && probe_skip <= want, "probe skip {probe_skip} outside (0, {want}]");
+            assert!(orbit.seed_len() <= SEED_TABLE_CAP + 1);
+        }
+
+        // Pinned growth-cap override: a tiny cap crosses at n=1 and floors
+        // out to skip 0; the lazy seed table carries no values past the cap.
+        let v = View::new(-1.749_438_805_518_34, 6e-16, 1e-18);
+        let mut orbit = ReferenceOrbitN::new();
+        orbit.build_into(&v.center_re, &v.center_im, v.max_iter(), frac_for_scale(v.scale));
+        set_sa_bmax(Some(0.5));
+        let skip = sa_skip(&mut orbit, w, h, v.scale, v.max_iter());
+        set_sa_bmax(None);
+        assert_eq!(skip, 0, "bmax override did not floor the skip to 0");
+
+        // Pinned SA_OVERRIDE render path: the forced skip reaches RenderMeta
+        // and the seed setup uses the forced value (clamped below trust).
+        set_sa_override(Some(37));
+        let mut small = vec![0u32; 32 * 32];
+        let meta = render(&v, 32, 32, &mut small);
+        assert_eq!(meta.seed_skip, 37, "SA_OVERRIDE=37 did not reach RenderMeta");
+        set_sa_override(Some(0));
+        let meta0 = render(&v, 32, 32, &mut small);
+        assert_eq!(meta0.seed_skip, 0, "SA_OVERRIDE=0 did not disable the seed");
+        set_sa_override(None);
+    }
+
     /// The depth-adaptive growth cap: the default cap for a frame must be
     /// the ladder's winner for its depth class — the shipped 5e5 below
     /// [`SA_ADAPTIVE_DEPTH`], 1e8 at or above — on one frame from each
@@ -3128,9 +3354,9 @@ mod tests {
             orbit.build_into(&v.center_re, &v.center_im, v.max_iter(), frac_for_scale(v.scale));
             let (w, h) = (96u32, 96u32);
             set_sa_bmax(None);
-            let auto = sa_skip(&orbit, w, h, v.scale, v.max_iter());
+            let auto = sa_skip(&mut orbit, w, h, v.scale, v.max_iter());
             set_sa_bmax(Some(want));
-            let pinned = sa_skip(&orbit, w, h, v.scale, v.max_iter());
+            let pinned = sa_skip(&mut orbit, w, h, v.scale, v.max_iter());
             set_sa_bmax(None);
             assert_eq!(
                 auto, pinned,
@@ -3535,8 +3761,8 @@ mod tests {
                                 prev_zi = zi;
                             }
                         }
-                        let rr2 = orbit.z_re2(j);
-                        let ri2 = orbit.z_im2(j);
+                        let rr2 = 2.0 * orbit.z_re(j);
+                        let ri2 = 2.0 * orbit.z_im(j);
                         let ndre = rr2 * dre - ri2 * dzi + dre * dre - dzi * dzi + dcx;
                         let ndzi = rr2 * dzi + ri2 * dre + (dre + dre) * dzi + dcy;
                         dre = ndre;
@@ -3762,8 +3988,8 @@ mod tests {
                                 prev[2] = zr;
                                 prev[3] = zi;
                             }
-                            let rr2 = orbit.z_re2(j);
-                            let ri2 = orbit.z_im2(j);
+                            let rr2 = 2.0 * orbit.z_re(j);
+                            let ri2 = 2.0 * orbit.z_im(j);
                             let ndre = rr2 * dre - ri2 * dzi + dre * dre - dzi * dzi + dcx;
                             let ndzi = rr2 * dzi + ri2 * dre + (dre + dre) * dzi + dcy;
                             dre = ndre;
@@ -4082,8 +4308,8 @@ mod tests {
                             esc = Some(iter);
                             break;
                         }
-                        let rr2 = reference.z_re2(i);
-                        let ri2 = reference.z_im2(i);
+                        let rr2 = 2.0 * reference.z_re(i);
+                        let ri2 = 2.0 * reference.z_im(i);
                         let ndre = rr2 * dre - ri2 * dzi + dre * dre - dzi * dzi + dcx;
                         let ndzi = rr2 * dzi + ri2 * dre + (dre + dre) * dzi + dcy;
                         dre = ndre;
@@ -4191,7 +4417,8 @@ mod tests {
             let max_iter = v.max_iter();
             let mut orbit = ReferenceOrbitN::new();
             orbit.build_into(&v.center_re, &v.center_im, max_iter, frac_for_scale(v.scale));
-            let skip = sa_skip(&orbit, fw, fh, v.scale, max_iter);
+            orbit.ensure_seed(60);
+            let skip = sa_skip(&mut orbit, fw, fh, v.scale, max_iter);
             // Dual true-walk over a strided grid, for the auto skip and a
             // few forced ones: the plain delta recurrence from δ=0, and the
             // seeded one from B̂_sk·dc starting at step `sk`. Per sk:
@@ -4225,8 +4452,8 @@ mod tests {
                             e = Some(i);
                             break;
                         }
-                        let rr2 = orbit.z_re2(j);
-                        let ri2 = orbit.z_im2(j);
+                        let rr2 = 2.0 * orbit.z_re(j);
+                        let ri2 = 2.0 * orbit.z_im(j);
                         let ndre = rr2 * dre - ri2 * dzi + dre * dre - dzi * dzi + dcx;
                         let ndzi = rr2 * dzi + ri2 * dre + (dre + dre) * dzi + dcy;
                         dre = ndre;
@@ -4249,8 +4476,8 @@ mod tests {
                                 es = Some(i);
                                 break;
                             }
-                            let rr2 = orbit.z_re2(j);
-                            let ri2 = orbit.z_im2(j);
+                            let rr2 = 2.0 * orbit.z_re(j);
+                            let ri2 = 2.0 * orbit.z_im(j);
                             let ndre = rr2 * sdr - ri2 * sdi + sdr * sdr - sdi * sdi + dcx;
                             let ndzi = rr2 * sdi + ri2 * sdr + (sdr + sdr) * sdi + dcy;
                             sdr = ndre;
@@ -4506,6 +4733,7 @@ mod tests {
             let max_iter = v.max_iter();
             let mut orbit = ReferenceOrbitN::new();
             orbit.build_into(&v.center_re, &v.center_im, max_iter, frac_for_scale(v.scale));
+            orbit.ensure_seed(SEED_TABLE_CAP);
             println!(
                 "SRS {label}: max_iter {max_iter}  wild {}  period {:?}",
                 orbit.wild_from, orbit.period,
@@ -4515,7 +4743,7 @@ mod tests {
             for &(clabel, bmax, margin) in &cells {
                 set_sa_bmax(Some(bmax));
                 set_sa_margin(Some(margin));
-                let s = sa_skip(&orbit, w, h, v.scale, max_iter);
+                let s = sa_skip(&mut orbit, w, h, v.scale, max_iter);
                 let (br, bi) = orbit.seed(s as usize);
                 println!(
                     "   {clabel}: skip {s:>4}  |B̂| {:.3e}",
@@ -4551,8 +4779,8 @@ mod tests {
                             e = Some(i);
                             break;
                         }
-                        let rr2 = orbit.z_re2(j);
-                        let ri2 = orbit.z_im2(j);
+                        let rr2 = 2.0 * orbit.z_re(j);
+                        let ri2 = 2.0 * orbit.z_im(j);
                         let ndre = rr2 * dre - ri2 * dzi + dre * dre - dzi * dzi + dcx;
                         let ndzi = rr2 * dzi + ri2 * dre + (dre + dre) * dzi + dcy;
                         dre = ndre;
@@ -4575,8 +4803,8 @@ mod tests {
                                 es = Some(i);
                                 break;
                             }
-                            let rr2 = orbit.z_re2(j);
-                            let ri2 = orbit.z_im2(j);
+                            let rr2 = 2.0 * orbit.z_re(j);
+                            let ri2 = 2.0 * orbit.z_im(j);
                             let ndre = rr2 * sdr - ri2 * sdi + sdr * sdr - sdi * sdi + dcx;
                             let ndzi = rr2 * sdi + ri2 * sdr + (sdr + sdr) * sdi + dcy;
                             sdr = ndre;
@@ -4811,7 +5039,7 @@ mod tests {
             let max_iter = v.max_iter();
             let mut reference = ReferenceOrbitN::new();
             reference.build_into(&v.center_re, &v.center_im, max_iter, frac_for_scale(v.scale));
-            let skip = sa_skip(&reference, w, h, v.scale, max_iter);
+            let skip = sa_skip(&mut reference, w, h, v.scale, max_iter);
             // Counted renders: lane/trip/survivor tallies + outcome mix,
             // SA on then off (off's lane count is the seed's cut, stated).
             let _ = perturbation_stats();
@@ -4911,7 +5139,7 @@ mod tests {
             let n = plain_end as usize;
             let mut levels: Vec<Vec<Blk>> = vec![Vec::with_capacity(n)];
             for i in 0..n {
-                let (ar, ai) = (reference.z_re2(i), reference.z_im2(i));
+                let (ar, ai) = (2.0 * reference.z_re(i), 2.0 * reference.z_im(i));
                 levels[0].push(Blk { ar, ai, br: 1.0, bi: 0.0, r: eps * (ar * ar + ai * ai).sqrt() });
             }
             loop {
@@ -4939,7 +5167,7 @@ mod tests {
             let max_iter = v.max_iter();
             let mut reference = ReferenceOrbitN::new();
             reference.build_into(&v.center_re, &v.center_im, max_iter, frac_for_scale(v.scale));
-            let skip = sa_skip(&reference, w, h, v.scale, max_iter);
+            let skip = sa_skip(&mut reference, w, h, v.scale, max_iter);
             let plain_end =
                 if reference.wild_from <= max_iter { reference.wild_from.saturating_sub(1) } else { max_iter };
             // δmax: the frame's largest |dc| — the merge rule's pixel-offset bound.
@@ -4976,8 +5204,8 @@ mod tests {
                             esc = Some(i);
                             break;
                         }
-                        let rr2 = reference.z_re2(j);
-                        let ri2 = reference.z_im2(j);
+                        let rr2 = 2.0 * reference.z_re(j);
+                        let ri2 = 2.0 * reference.z_im(j);
                         let ndre = rr2 * dre - ri2 * dzi + dre * dre - dzi * dzi + dcx;
                         let ndzi = rr2 * dzi + ri2 * dre + (dre + dre) * dzi + dcy;
                         dre = ndre;
@@ -5074,8 +5302,8 @@ mod tests {
                         } else {
                             // The exact step: the shipped recurrence.
                             let j = i;
-                            let rr2 = reference.z_re2(j);
-                            let ri2 = reference.z_im2(j);
+                            let rr2 = 2.0 * reference.z_re(j);
+                            let ri2 = 2.0 * reference.z_im(j);
                             let ndre = rr2 * ar - ri2 * ai + ar * ar - ai * ai + dcx;
                             let ndzi = rr2 * ai + ri2 * ar + (ar + ar) * ai + dcy;
                             ar = ndre;
@@ -5424,7 +5652,7 @@ mod tests {
             let max_iter = v.max_iter();
             let mut reference = ReferenceOrbitN::new();
             reference.build_into(&v.center_re, &v.center_im, max_iter, frac_for_scale(v.scale));
-            let skip = sa_skip(&reference, w, h, v.scale, max_iter);
+            let skip = sa_skip(&mut reference, w, h, v.scale, max_iter);
             let plain_end =
                 if reference.wild_from <= max_iter { reference.wild_from.saturating_sub(1) } else { max_iter };
             let dmax = v.scale * ((w as f64 / 2.0).powi(2) + (h as f64 / 2.0).powi(2)).sqrt();
@@ -5644,7 +5872,7 @@ mod tests {
             let max_iter = v.max_iter();
             let mut reference = ReferenceOrbitN::new();
             reference.build_into(&v.center_re, &v.center_im, max_iter, frac_for_scale(v.scale));
-            let skip = sa_skip(&reference, w, h, v.scale, max_iter);
+            let skip = sa_skip(&mut reference, w, h, v.scale, max_iter);
             let plain_end =
                 if reference.wild_from <= max_iter { reference.wild_from.saturating_sub(1) } else { max_iter };
             let dmax = v.scale * ((w as f64 / 2.0).powi(2) + (h as f64 / 2.0).powi(2)).sqrt();
@@ -5750,7 +5978,7 @@ mod tests {
             let max_iter = v.max_iter();
             let mut reference = ReferenceOrbitN::new();
             reference.build_into(&v.center_re, &v.center_im, max_iter, frac_for_scale(v.scale));
-            let skip = sa_skip(&reference, w, h, v.scale, max_iter);
+            let skip = sa_skip(&mut reference, w, h, v.scale, max_iter);
             let plain_end =
                 if reference.wild_from <= max_iter { reference.wild_from.saturating_sub(1) } else { max_iter };
             let (half_w, half_h) = (w as f64 * 0.5, h as f64 * 0.5);
@@ -5810,8 +6038,8 @@ mod tests {
                             esc = Some(i);
                             break;
                         }
-                        let rr2 = reference.z_re2(j);
-                        let ri2 = reference.z_im2(j);
+                        let rr2 = 2.0 * reference.z_re(j);
+                        let ri2 = 2.0 * reference.z_im(j);
                         let ndre = rr2 * dre - ri2 * dzi + dre * dre - dzi * dzi + dcx;
                         let ndzi = rr2 * dzi + ri2 * dre + (dre + dre) * dzi + dcy;
                         dre = ndre;
@@ -6089,8 +6317,8 @@ mod tests {
             let max_iter = v.max_iter();
             let mut reference = ReferenceOrbitN::new();
             reference.build_into(&v.center_re, &v.center_im, max_iter, frac_for_scale(v.scale));
-            let skip720 = sa_skip(&reference, w, h, v.scale, max_iter);
-            let skip96 = sa_skip(&reference, sw, sh, v.scale, max_iter);
+            let skip720 = sa_skip(&mut reference, w, h, v.scale, max_iter);
+            let skip96 = sa_skip(&mut reference, sw, sh, v.scale, max_iter);
             let wild = reference.wild_from;
             let plain_end =
                 if wild <= max_iter { wild.saturating_sub(1) } else { max_iter };
@@ -6448,8 +6676,8 @@ mod tests {
             let max_iter = v.max_iter();
             let mut reference = ReferenceOrbitN::new();
             reference.build_into(&v.center_re, &v.center_im, max_iter, frac_for_scale(v.scale));
-            let skip720 = sa_skip(&reference, w, h, v.scale, max_iter);
-            let skip96 = sa_skip(&reference, sw, sh, v.scale, max_iter);
+            let skip720 = sa_skip(&mut reference, w, h, v.scale, max_iter);
+            let skip96 = sa_skip(&mut reference, sw, sh, v.scale, max_iter);
             let wild = reference.wild_from;
             let plain_end = if wild <= max_iter { wild.saturating_sub(1) } else { max_iter };
             let dmax = v.scale * ((w as f64 / 2.0).powi(2) + (h as f64 / 2.0).powi(2)).sqrt();
@@ -6586,7 +6814,7 @@ mod tests {
             let max_iter = v.max_iter();
             let mut reference = ReferenceOrbitN::new();
             reference.build_into(&v.center_re, &v.center_im, max_iter, frac_for_scale(v.scale));
-            let skip = sa_skip(&reference, w, h, v.scale, max_iter);
+            let skip = sa_skip(&mut reference, w, h, v.scale, max_iter);
             let wild = reference.wild_from;
             let plain_end = if wild <= max_iter { wild.saturating_sub(1) } else { max_iter };
             let dmax = v.scale * ((w as f64 / 2.0).powi(2) + (h as f64 / 2.0).powi(2)).sqrt();
@@ -6902,7 +7130,7 @@ mod tests {
             orbit.build_into(&view.center_re, &view.center_im, view.max_iter(), crate::fxn::frac_for_scale(view.scale));
             let wild = orbit.wild_from;
             let plain_end = if wild <= view.max_iter() { wild.saturating_sub(1) } else { view.max_iter() };
-            let skip = sa_skip(&orbit, 256, 256, view.scale, view.max_iter());
+            let skip = sa_skip(&mut orbit, 256, 256, view.scale, view.max_iter());
             println!("{label} skip {skip} plain_end {plain_end}", );
             let (sb_re, sb_im) = orbit.seed(skip as usize);
             let sb_abs = sb_re.hypot(sb_im);
@@ -6961,8 +7189,8 @@ mod tests {
                         let rabs = rr.hypot(ri);
                         let ratio = if rabs + dabs > 0.0 { dabs / (rabs + dabs) } else { 0.0 };
                         rel = rel * (1.0 + ratio) + 3.0 * f64::EPSILON * (1.0 + rabs);
-                        let rr2 = orbit.z_re2(i);
-                        let ri2 = orbit.z_im2(i);
+                        let rr2 = 2.0 * orbit.z_re(i);
+                        let ri2 = 2.0 * orbit.z_im(i);
                         let ndre = rr2 * dre - ri2 * dzi + dre * dre - dzi * dzi + dcx;
                         let ndzi = rr2 * dzi + ri2 * dre + (dre + dre) * dzi + dcy;
                         dre = ndre;
@@ -7074,7 +7302,7 @@ mod tests {
                 println!("false-esc pixel col {col} row {row}");
                 let mut orbit = ReferenceOrbitN::new();
                 orbit.build_into(&view.center_re, &view.center_im, view.max_iter(), crate::fxn::frac_for_scale(view.scale));
-                let skip = sa_skip(&orbit, w, h, view.scale, view.max_iter());
+                let skip = sa_skip(&mut orbit, w, h, view.scale, view.max_iter());
                 println!("  wild {} skip {skip} plain_end {}", orbit.wild_from, if orbit.wild_from <= view.max_iter() { orbit.wild_from - 1 } else { view.max_iter() });
                 let dcx = ((col as f64) - 48.0) * view.scale;
                 let dcy = -((row as f64) - 48.0) * view.scale;
@@ -7096,7 +7324,7 @@ mod tests {
                     let rabs = rr.hypot(ri);
                     let ratio = if rabs + dabs > 0.0 { dabs / (rabs + dabs) } else { 0.0 };
                     rel = rel * (1.0 + ratio) + 3.0 * f64::EPSILON * (1.0 + rabs);
-                    let (rr2, ri2) = (orbit.z_re2(i2), orbit.z_im2(i2));
+                    let (rr2, ri2) = (2.0 * orbit.z_re(i2), 2.0 * orbit.z_im(i2));
                     dre = rr2 * dre - ri2 * dzi + dre * dre - dzi * dzi + dcx;
                     dzi = rr2 * dzi + ri2 * dre + (dre + dre) * dzi + dcy;
                     if iter % 20 == 0 || iter + 1 == plain_end {
@@ -7322,6 +7550,45 @@ mod tests {
         // ... while one just above it is.
         let mut s: Vec<f64> = (0..200).map(|i| 1000.0 + i as f64 * 1e-10).collect();
         assert!(escape_window(&mut s).is_some());
+    }
+
+    /// The unstable window sort must give the exact same finite-value
+    /// window/percentiles as the old stable sort, including duplicate-heavy
+    /// sample sets and outliers, independent of input order.
+    #[test]
+    fn escape_window_unstable_sort_matches_stable_with_duplicates_and_outliers() {
+        let mut base: Vec<f64> = (0..400).map(|i| 30.0 + (i % 7) as f64 * 0.75).collect();
+        base.extend([30.0; 25]);
+        base.extend([0.0; 7]);
+        base.extend([1.0e9; 9]);
+        base.extend([1.5e5; 3]);
+        let mut got = base.clone();
+        let got_window = escape_window(&mut got);
+        let mut stable = base.clone();
+        stable.sort_by(f64::total_cmp);
+        let n = stable.len();
+        let lo = stable[(n as f64 * 0.01) as usize];
+        let hi = stable[((n as f64 * 0.99) as usize).min(n - 1)];
+        let w = hi - lo;
+        let want = (w.is_finite() && w >= ADAPTIVE_MIN_SIGNAL).then_some((lo, w));
+        assert_eq!(
+            got_window.map(|(a, b)| (a.to_bits(), b.to_bits())),
+            want.map(|(a, b)| (a.to_bits(), b.to_bits())),
+            "unstable sort changed the escape window",
+        );
+        assert_eq!(got.len(), stable.len());
+        assert!(
+            got.iter().zip(&stable).all(|(a, b)| a.total_cmp(b) == std::cmp::Ordering::Equal),
+            "unstable sort changed the sorted multiset",
+        );
+        // Permutation invariance with the same duplicate/outlier mix.
+        let mut shuffled = base.clone();
+        shuffled.rotate_left(137);
+        shuffled.reverse();
+        assert_eq!(
+            escape_window(&mut shuffled).map(|(a, b)| (a.to_bits(), b.to_bits())),
+            got_window.map(|(a, b)| (a.to_bits(), b.to_bits())),
+        );
     }
 
     /// A frame whose centre lies near a Misiurewicz point — the user's
@@ -7936,10 +8203,16 @@ mod tests {
         let n = coarse.stored_len();
         assert_eq!(&coarse.zre[..n], &fine.zre[..n], "zre differs across frac grids");
         assert_eq!(&coarse.zim[..n], &fine.zim[..n], "zim differs across frac grids");
-        assert_eq!(&coarse.zre2[..n], &fine.zre2[..n], "zre2 differs across frac grids");
-        assert_eq!(&coarse.zim2[..n], &fine.zim2[..n], "zim2 differs across frac grids");
-        assert_eq!(&coarse.seed_re[..n], &fine.seed_re[..n], "seed_re differs across frac grids");
-        assert_eq!(&coarse.seed_im[..n], &fine.seed_im[..n], "seed_im differs across frac grids");
+        let seed_end = SEED_TABLE_CAP.min(n.saturating_sub(1));
+        coarse.ensure_seed(seed_end);
+        fine.ensure_seed(seed_end);
+        assert_eq!(coarse.seed_len(), fine.seed_len());
+        for i in 0..=seed_end {
+            let (cr, ci) = coarse.seed(i);
+            let (fr, fi) = fine.seed(i);
+            assert_eq!(cr.to_bits(), fr.to_bits(), "seed_re[{i}] differs across frac grids");
+            assert_eq!(ci.to_bits(), fi.to_bits(), "seed_im[{i}] differs across frac grids");
+        }
     }
 
     /// Active drag-blit geometry coverage for odd framebuffers and 1-pixel
