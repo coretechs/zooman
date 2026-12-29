@@ -19,12 +19,14 @@
 //! the zoom level changes.
 //!
 //! Frames are rendered on a background thread. Input updates a *target*
-//! view; the main thread eases the displayed view toward it and hands the
-//! worker one job per animation step. The worker drops stale jobs, so the
-//! display always shows the newest frame the CPU can produce, and moving
-//! frames render at reduced resolution — a divisor that adapts to the
-//! measured frame time, so fast views move at full resolution. Reduced
-//! frames still cover the view's full extent (coarser pixels, same framing).
+//! view; the main thread eases the displayed view toward it and keeps at
+//! most one job in flight. Requests that arrive while the worker is busy
+//! coalesce into one pending flag and dispatch the latest view when the
+//! frame returns, so the display always shows the newest frame the CPU can
+//! produce without queueing or dropping jobs. Moving frames render at
+//! reduced resolution — a divisor that adapts to the measured frame time, so
+//! fast views move at full resolution. Reduced frames still cover the view's
+//! full extent (coarser pixels, same framing).
 
 // Step 1 of REWRITE.md: zero-allocation fixed-point — the core's number
 // type (step 9 retired the v1 modules it had lived alongside).
@@ -393,6 +395,37 @@ struct Presented {
     buf: Vec<u32>,
 }
 
+/// Render `job` into its own buffer through the worker's persistent orbit
+/// and pool: the drag-blit branch when a source was handed over, otherwise a
+/// full render. Shared by the worker thread and the headless lifecycle tests
+/// so both exercise the exact same decision path.
+fn render_job(job: &mut Job, pool: &rayon::ThreadPool, orbit: &mut ReferenceOrbitN) -> shade::RenderMeta {
+    match (job.blit, job.prev.as_deref(), job.prev_meta) {
+        (Some((dx, dy)), Some(src), Some(pm)) => shade::render_blit_in(
+            pool,
+            orbit,
+            &job.view,
+            job.step,
+            job.width,
+            job.height,
+            src,
+            pm,
+            dx,
+            dy,
+            &mut job.buf,
+        ),
+        _ => shade::render_extents_in(
+            pool,
+            orbit,
+            &job.view,
+            job.step,
+            job.width,
+            job.height,
+            &mut job.buf,
+        ),
+    }
+}
+
 #[derive(Default)]
 struct App {
     /// The view currently on screen; eases toward `target` while animating.
@@ -441,6 +474,21 @@ struct App {
     /// Dimensions of the most recently dispatched job; frames of any other
     /// size are stale (the window moved while they were in flight).
     last_dispatch: Option<(u32, u32)>,
+    /// A render job is on the worker. At most one job is ever in flight: a
+    /// request that arrives meanwhile only sets `dispatch_pending`, so the
+    /// job channel never holds a second job and no job (or its blit source)
+    /// is ever dropped by worker-side coalescing.
+    job_in_flight: bool,
+    /// A newer frame was requested while a job was in flight. The latest
+    /// view/size/palette/phase is dispatched when the in-flight frame returns
+    /// (or on the next redraw/about-to-wait); at most one such request is
+    /// remembered, because only the newest state matters.
+    dispatch_pending: bool,
+    /// Test-only count of pixel-buffer heap allocations/reallocations made by
+    /// `dispatch_job` (pool misses or capacity growth). Lets lifecycle tests
+    /// assert that steady-state rendering does no buffer churn.
+    #[cfg(test)]
+    buffer_allocations: usize,
     /// Exponential moving average of the worker's frame cost, normalised to
     /// the wall time a full-resolution frame would take on a whole-machine
     /// pool — drives the divisor chosen while the view moves.
@@ -500,44 +548,12 @@ impl App {
                 // `build_into`); each frame rebuilds its prefix in place.
                 let mut orbit = ReferenceOrbitN::new();
                 while let Ok(mut job) = job_rx.recv() {
-                    // Keep only the newest job: anything already queued
-                    // behind it describes a view the user has moved past.
-                    // (The dropped job's blit source is lost with it — the
-                    // same fate as its destination buffer today.)
-                    while let Ok(next) = job_rx.try_recv() {
-                        job = next;
-                    }
+                    // The main thread's in-flight gate guarantees at most one
+                    // job is ever queued, so there is nothing to coalesce or
+                    // drop here: every job's destination and blit-source
+                    // buffers ride back on its Frame for recycling.
                     let t0 = Instant::now();
-                    // Drag blit: a pure integer-pixel pan of the frame on
-                    // screen translates its pixels and renders only the
-                    // exposed edge strips through the normal path.
-                    let blit = job.blit.take();
-                    let prev = job.prev.take();
-                    let prev_meta = job.prev_meta.take();
-                    let meta = match (&blit, prev.as_deref(), prev_meta) {
-                        (Some((dx, dy)), Some(src), Some(pm)) => shade::render_blit_in(
-                            &pool,
-                            &mut orbit,
-                            &job.view,
-                            job.step,
-                            job.width,
-                            job.height,
-                            src,
-                            pm,
-                            *dx,
-                            *dy,
-                            &mut job.buf,
-                        ),
-                        _ => shade::render_extents_in(
-                            &pool,
-                            &mut orbit,
-                            &job.view,
-                            job.step,
-                            job.width,
-                            job.height,
-                            &mut job.buf,
-                        ),
-                    };
+                    let meta = render_job(&mut job, &pool, &mut orbit);
                     let render_ms = t0.elapsed().as_secs_f64() * 1e3;
                     // The pool size this frame actually ran on.
                     let work_ms = render_ms * threads as f64;
@@ -551,13 +567,13 @@ impl App {
                         width: job.width,
                         height: job.height,
                         work_ms,
-                        view: job.view.clone(),
+                        view: job.view,
                         step: job.step,
                         palette_gen: job.palette_gen,
                         meta,
                         // The blit source rides back for recycling, whether
                         // or not the render ended up using it.
-                        prev,
+                        prev: job.prev,
                     };
                     if frame_tx.send(frame).is_err() || proxy.send_event(FrameReady).is_err() {
                         break;
@@ -725,8 +741,8 @@ impl App {
 
     /// Render the displayed view at `resolution` and write it to the home
     /// directory. The work runs on a thread of its own, so the display
-    /// pipeline is never blocked or handed a job that would be dropped as
-    /// stale; one screenshot renders at a time.
+    /// pipeline is never blocked and the screenshot is never coalesced away
+    /// by a newer view; one screenshot renders at a time.
     fn take_screenshot_at(&self, resolution: ScreenshotResolution) {
         if self.screenshot_busy.swap(true, Ordering::Acquire) {
             return;
@@ -793,6 +809,16 @@ impl App {
             .last_tick
             .map_or(1.0 / 60.0, |t| now.saturating_duration_since(t).as_secs_f64().min(0.1));
         self.last_tick = Some(now);
+        self.advance_animation(dt)
+    }
+
+    /// Advance the displayed view one animation step of `dt` seconds toward
+    /// the target, snapping and clearing `animating` when close. Split from
+    /// [`App::step_animation`] so tests can step with a fixed dt.
+    fn advance_animation(&mut self, dt: f64) -> bool {
+        if !self.animating {
+            return false;
+        }
         let settled = ease_step(&mut self.view, &self.target, dt);
         if settled {
             self.view = self.target.clone();
@@ -841,7 +867,12 @@ impl App {
 
     fn dispatch_job(&mut self) {
         let (w, h) = (self.size.width, self.size.height);
-        if w == 0 || h == 0 {
+        if w == 0 || h == 0 || self.tx.is_none() {
+            // Nothing can be sent (minimised window or no worker): don't
+            // leave a pending request to spin or stick forever.
+            if !self.job_in_flight {
+                self.dispatch_pending = false;
+            }
             return;
         }
         let Some(tx) = self.tx.as_ref() else {
@@ -863,8 +894,26 @@ impl App {
         // of plane (exactly: window width × scale, spread over `rw` pixels).
         let step = self.view.scale * w as f64 / rw as f64;
         let budget_ms = if moving { MOVE_BUDGET_MS } else { SETTLE_BUDGET_MS };
+        if self.job_in_flight {
+            // One job at a time: don't pop a buffer or claim the presented
+            // frame yet. Remember only that the latest state still needs a
+            // render; update the expected size so an older-sized frame is
+            // stale rather than replacing the latest requested view.
+            self.last_dispatch = Some((rw, rh));
+            self.dispatch_pending = true;
+            return;
+        }
         let mut buf = self.pool.pop().unwrap_or_default();
         let need = (rw * rh) as usize;
+        // A fresh Vec has capacity 0 and a recycled one may be too small on a
+        // divisor flip; either way this is the one place a pixel buffer can
+        // allocate/grow, which the lifecycle tests count.
+        if buf.capacity() < need {
+            #[cfg(test)]
+            {
+                self.buffer_allocations += 1;
+            }
+        }
         buf.reserve(need.saturating_sub(buf.len()));
         // Safety: the render worker writes every element of the slice it is
         // handed before anything reads it, so the (possibly recycled,
@@ -888,16 +937,15 @@ impl App {
         } else {
             None // deep: the blit body would mismatch a full render (see BLIT_MAX_DEPTH)
         };
-        let (prev, prev_meta) = if blit.is_some() {
-            match self.presented.take() {
-                Some(p) => (Some(p.buf), Some(p.meta)),
-                None => (None, None),
+        let claimed = if blit.is_some() { self.presented.take() } else { None };
+        let (prev, prev_meta, restore_presented) = match claimed {
+            Some(p) => {
+                let restore = (p.view.clone(), p.step, p.width, p.height, p.palette_gen, p.meta);
+                (Some(p.buf), Some(p.meta), Some(restore))
             }
-        } else {
-            (None, None)
+            None => (None, None, None),
         };
-        self.last_dispatch = Some((rw, rh));
-        let _ = tx.send(Job {
+        let job = Job {
             view: self.view.clone(),
             step,
             width: rw,
@@ -908,7 +956,48 @@ impl App {
             blit,
             prev_meta,
             prev,
-        });
+        };
+        match tx.send(job) {
+            Ok(()) => {
+                self.last_dispatch = Some((rw, rh));
+                self.job_in_flight = true;
+                self.dispatch_pending = false;
+            }
+            Err(err) => {
+                // The worker is gone: put everything back exactly as it was
+                // (presented frame and its metadata, the job buffer) and
+                // leave the gate open so the caller isn't stuck in flight.
+                let job = err.0;
+                self.pool.push(job.buf);
+                match (job.prev, restore_presented) {
+                    (Some(prev), Some((view, pstep, pw, ph, pgen, pmeta))) => {
+                        self.presented = Some(Presented {
+                            view,
+                            step: pstep,
+                            width: pw,
+                            height: ph,
+                            palette_gen: pgen,
+                            meta: pmeta,
+                            buf: prev,
+                        });
+                    }
+                    (Some(prev), None) => self.pool.push(prev),
+                    (None, _) => {}
+                }
+                self.job_in_flight = false;
+                self.dispatch_pending = false;
+            }
+        }
+    }
+
+    /// Dispatch the latest coalesced request once no job is in flight, or
+    /// clear it if the request cannot be sent. Called from FrameReady, redraw,
+    /// and `about_to_wait` so a returned frame can never strand a pending
+    /// view and animation/cycling never stalls.
+    fn flush_pending_dispatch(&mut self) {
+        if self.dispatch_pending && !self.job_in_flight {
+            self.dispatch_job();
+        }
     }
 
     /// The drag-blit offset of a job at (`rw`, `rh`, `step`) against the
@@ -944,15 +1033,15 @@ impl App {
         Some((dx, dy))
     }
 
-    /// Present the newest finished frame (if any) into the window surface,
-    /// nearest-neighbour upscaled when it rendered at reduced resolution.
-    fn present_ready(&mut self) {
-        let Some(rx) = self.rx.as_mut() else {
-            return;
-        };
+    /// Drain finished frames from the worker, returning the newest and
+    /// recycling any older ones. A frame actually received releases the
+    /// in-flight gate unconditionally, before any staleness/surface check can
+    /// reject it, so the gate can never wedge.
+    fn poll_ready_frame(&mut self) -> Option<Frame> {
+        let rx = self.rx.as_mut()?;
         let mut latest: Option<Frame> = None;
         while let Ok(frame) = rx.try_recv() {
-            if let Some(old) = latest {
+            if let Some(old) = latest.take() {
                 self.pool.push(old.buf);
                 if let Some(prev) = old.prev {
                     self.pool.push(prev);
@@ -973,45 +1062,34 @@ impl App {
             }
             latest = Some(frame);
         }
+        if latest.is_some() {
+            self.job_in_flight = false;
+        }
         // Re-pick the moving-frame divisor from the fresh timing (after the
         // receiver borrow ends).
         self.update_moving_div();
-        let Some(frame) = latest else {
-            return;
-        };
-        // Only frames of the size we last asked for are current; anything
-        // else is stale (the window moved, or a newer job is in flight).
-        let current = self.last_dispatch.is_some_and(|(w, h)| frame.width == w && frame.height == h);
-        let Some((_, surface)) = self.gfx.as_mut() else {
-            if current {
-                self.pool.push(frame.buf);
-                if let Some(prev) = frame.prev {
-                    self.pool.push(prev);
-                }
-            }
-            return;
-        };
-        let Ok(mut buffer) = surface.buffer_mut() else {
-            self.pool.push(frame.buf);
-            if let Some(prev) = frame.prev {
-                self.pool.push(prev);
-            }
-            return;
-        };
-        let (bw, bh) = (buffer.width().get(), buffer.height().get());
-        if !current || bw == 0 || bh == 0 || frame.width > bw || frame.height > bh {
-            self.pool.push(frame.buf);
-            if let Some(prev) = frame.prev {
-                self.pool.push(prev);
-            }
-            return;
+        latest
+    }
+
+    /// Only frames of the size we last asked for are current; anything else
+    /// is stale (the window moved, or a newer job superseded it).
+    fn frame_is_current(&self, frame: &Frame) -> bool {
+        self.last_dispatch
+            .is_some_and(|(w, h)| frame.width == w && frame.height == h)
+    }
+
+    /// Return a frame that will not be presented to the pool: both its
+    /// destination buffer and any drag-blit source it carried.
+    fn recycle_frame(&mut self, frame: Frame) {
+        self.pool.push(frame.buf);
+        if let Some(prev) = frame.prev {
+            self.pool.push(prev);
         }
-        blit_nearest(&frame.buf, &mut buffer, frame.width, frame.height, bw, bh);
-        let _ = buffer.present();
-        self.frames += 1;
-        // Keep this frame as the drag blit's source; the one it replaces
-        // goes back to the pool — unless a dispatch already claimed it as a
-        // blit source, in which case it rides back in `frame.prev` above.
+    }
+
+    /// Make an accepted frame the drag blit's `presented` source, recycling
+    /// the frame it replaces and the blit source this frame consumed.
+    fn install_presented(&mut self, frame: Frame) {
         let old = self.presented.replace(Presented {
             view: frame.view,
             step: frame.step,
@@ -1030,6 +1108,81 @@ impl App {
         if self.dump.is_some() && self.dump_start.is_none() {
             self.dump_start = Some(Instant::now());
         }
+    }
+
+    /// Blit `frame` into the window surface and present it. Returns false
+    /// when there is no usable surface/buffer (or the frame doesn't fit), in
+    /// which case the caller recycles it — buffers are never dropped.
+    fn present_to_surface(&mut self, frame: &Frame) -> bool {
+        let Some((_, surface)) = self.gfx.as_mut() else {
+            return false;
+        };
+        let Ok(mut buffer) = surface.buffer_mut() else {
+            return false;
+        };
+        let (bw, bh) = (buffer.width().get(), buffer.height().get());
+        if bw == 0 || bh == 0 || frame.width > bw || frame.height > bh {
+            return false;
+        }
+        blit_nearest(&frame.buf, &mut buffer, frame.width, frame.height, bw, bh);
+        let _ = buffer.present();
+        true
+    }
+
+    /// The single accept/reject transition for a finished frame: a current
+    /// frame whose surface presentation succeeded becomes the new presented
+    /// blit source (recycling the old one and its blit source); every other
+    /// case recycles both buffers.
+    fn accept_frame(&mut self, frame: Frame, surface_accepts: bool) {
+        if surface_accepts && self.frame_is_current(&frame) {
+            self.frames += 1;
+            self.install_presented(frame);
+        } else {
+            self.recycle_frame(frame);
+        }
+    }
+
+    /// Present one received frame into the window (if it is current and the
+    /// surface accepts it), installing it as the presented blit source or
+    /// recycling it on every rejection path.
+    fn present_frame(&mut self, frame: Frame) {
+        let accepted = self.frame_is_current(&frame) && self.present_to_surface(&frame);
+        self.accept_frame(frame, accepted);
+    }
+
+    /// Present the newest finished frame (if any) into the window surface,
+    /// nearest-neighbour upscaled when it rendered at reduced resolution.
+    fn present_ready(&mut self) {
+        if let Some(frame) = self.poll_ready_frame() {
+            self.present_frame(frame);
+        }
+    }
+
+    /// Headless lifecycle seam: uses the same poll/accept/recycle/flush
+    /// transitions as `present_ready`, with the surface step reported as
+    /// accepted, so tests drive the full worker/main state machine
+    /// deterministically without a window.
+    #[cfg(test)]
+    fn present_ready_headless(&mut self) {
+        if let Some(frame) = self.poll_ready_frame() {
+            self.accept_frame(frame, true);
+        }
+    }
+
+    /// The FrameReady transition: present the newest finished frame, then
+    /// dispatch the latest coalesced request (if any) now that the gate is
+    /// open. Shared verbatim by the winit handler and headless tests.
+    fn handle_frame_ready(&mut self) {
+        self.present_ready();
+        self.flush_pending_dispatch();
+    }
+
+    /// Test-only counterpart of `handle_frame_ready` using the headless
+    /// presenter; every gate/install/recycle/flush transition is shared.
+    #[cfg(test)]
+    fn handle_frame_ready_headless(&mut self) {
+        self.present_ready_headless();
+        self.flush_pending_dispatch();
     }
 
     /// Read back the presented window contents (X11 only) and save as PPM.
@@ -1092,12 +1245,15 @@ impl ApplicationHandler<FrameReady> for App {
 
     /// The render worker finished a frame.
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: FrameReady) {
-        self.present_ready();
+        self.handle_frame_ready();
     }
 
     /// Schedule the next animation or color-cycle step, or sleep until the
     /// next event when nothing is moving.
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // An in-flight frame may have released the gate since the last event;
+        // send the coalesced latest view now rather than sleeping on it.
+        self.flush_pending_dispatch();
         let now = Instant::now();
         event_loop.set_control_flow(match self.next_step(now) {
             Some(due) if due > now => ControlFlow::WaitUntil(due),
@@ -1280,16 +1436,19 @@ impl ApplicationHandler<FrameReady> for App {
                         self.cycle_dispatched_at = Some(now);
                     }
                 }
-                // One job per animation step; the worker keeps only the
-                // newest, so lag just skips intermediate frames. The settling
-                // frame dispatches too — at full resolution — so the screen
-                // never keeps showing the last reduced-res moving frame.
-                // A cycling frame dispatches on the throttle's due frames only; an animating
-                // cycle still dispatches every step through the animating term.
+                // One job in flight at most: present anything ready first so
+                // the gate opens, then dispatch this step's latest view (a
+                // request while the worker is busy merely sets pending). The
+                // settling frame dispatches too — at full resolution — so the
+                // screen never keeps showing the last reduced-res moving
+                // frame. A cycling frame dispatches on the throttle's due
+                // frames only; an animating cycle still dispatches every step
+                // through the animating term.
+                self.present_ready();
                 if self.animating || cycle_due || settled {
                     self.dispatch_job();
                 }
-                self.present_ready();
+                self.flush_pending_dispatch();
                 if self.dump.is_some() {
                     self.dump_since.get_or_insert_with(Instant::now);
                     let due = self
@@ -1906,6 +2065,50 @@ mod app_tests {
         }
     }
 
+    /// Simulate the worker returning a dispatched job: render it through the
+    /// same `render_job` path as the worker thread and wrap it as a `Frame`.
+    /// `work_ms` is the actual measured test-render time (the EMA plumbing
+    /// consumes it; tests never assert timing).
+    fn frame_from_job(
+        mut job: Job,
+        pool: &rayon::ThreadPool,
+        orbit: &mut ReferenceOrbitN,
+    ) -> Frame {
+        let t0 = Instant::now();
+        let meta = render_job(&mut job, pool, orbit);
+        let work_ms = t0.elapsed().as_secs_f64() * 1e3;
+        Frame {
+            buf: std::mem::take(&mut job.buf),
+            width: job.width,
+            height: job.height,
+            work_ms,
+            view: job.view,
+            step: job.step,
+            palette_gen: job.palette_gen,
+            meta,
+            prev: job.prev.take(),
+        }
+    }
+
+    /// Heap allocation identity of a pixel buffer: pointer + capacity (the
+    /// length changes across reduced/full divisor flips, the allocation does
+    /// not when it is merely recycled).
+    fn buf_identity(buf: &Vec<u32>) -> (usize, usize) {
+        (buf.as_ptr() as usize, buf.capacity())
+    }
+
+    fn same_view(a: &View, b: &View) -> bool {
+        a.center_re == b.center_re
+            && a.center_im == b.center_im
+            && a.scale.to_bits() == b.scale.to_bits()
+    }
+
+    /// Dispatch-only tests don't render queued jobs; pretend the job returned.
+    fn finish_in_flight(app: &mut App) {
+        app.job_in_flight = false;
+        app.dispatch_pending = false;
+    }
+
     /// Reference mapping: dst[y][x] = src[floor(y*sh/dh)][floor(x*sw/dw)].
     fn blit_reference(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u32> {
         (0..dh)
@@ -2126,6 +2329,8 @@ mod app_tests {
         assert_eq!(job.prev, Some(vec![7; (128 * 72) as usize]));
         assert_eq!(job.palette_gen, palette::palette_gen());
         assert!(app.presented.is_none(), "the presented buffer rode the job");
+        assert!(app.job_in_flight);
+        finish_in_flight(&mut app);
 
         // Not a pan: a fresh presented frame stays on screen when the job
         // zooms (its step no longer matches).
@@ -2409,11 +2614,645 @@ mod app_tests {
         assert_eq!(job.blit, None, "cycling suppressed the identity blit");
         assert!(job.prev.is_none());
         assert!(app.presented.is_some(), "cycling leaves the presented frame alone");
+        assert!(app.job_in_flight);
+        finish_in_flight(&mut app);
         // Toggle off: the frozen phase's final frame blits like any pan.
         app.cycling = false;
         app.dispatch_job();
         let job = job_rx.recv().expect("a job");
         assert_eq!(job.blit, Some((0, 0)));
+    }
+
+    /// WP-08 stress/regression: view changes arriving faster than the worker
+    /// can finish a frame must coalesce behind the main-thread in-flight gate
+    /// (never queueing a second job), reuse a fixed two-buffer pool with zero
+    /// buffer allocations after warm-up, keep every pan's presented blit
+    /// source on the chain, and end on pixels identical to a fresh render.
+    /// All interleavings are deterministic: extra requests are issued before
+    /// the in-flight job is completed (no sleeps or timing claims).
+    #[test]
+    fn worker_gate_stress_reuses_buffers_and_preserves_blit_chain() {
+        let _lock = crate::shade::FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _globals = AppTestGlobals;
+        let mut app = App::default();
+        let (w, h) = (64u32, 48u32);
+        app.size = PhysicalSize::new(w, h);
+        let (job_tx, job_rx) = mpsc::channel::<Job>();
+        let (frame_tx, frame_rx) = mpsc::channel::<Frame>();
+        app.tx = Some(job_tx);
+        app.rx = Some(frame_rx);
+        let pool = build_pool(2);
+        let mut orbit = ReferenceOrbitN::new();
+
+        // Warm-up 1: initial full frame allocates buffer P0 and presents it.
+        app.dispatch_job();
+        assert!(app.job_in_flight);
+        let job = job_rx.recv().expect("initial job");
+        assert!(matches!(job_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!((job.width, job.height), (w, h));
+        let p0 = buf_identity(&job.buf);
+        let frame = frame_from_job(job, &pool, &mut orbit);
+        frame_tx.send(frame).unwrap();
+        app.handle_frame_ready_headless();
+        assert!(!app.job_in_flight && !app.dispatch_pending);
+        assert_eq!(buf_identity(&app.presented.as_ref().unwrap().buf), p0);
+        assert!(app.pool.is_empty());
+        assert_eq!(app.buffer_allocations, 1);
+
+        // Warm-up 2: first pan claims P0 as its blit source and allocates P1.
+        // After this, the two buffers must ping-pong without churn.
+        app.view.pan(1.0, 0.0);
+        app.dispatch_job();
+        assert!(app.job_in_flight && !app.dispatch_pending);
+        let job = job_rx.recv().expect("first pan job");
+        assert!(matches!(job_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(job.blit, Some((1, 0)));
+        assert_eq!(buf_identity(job.prev.as_ref().unwrap()), p0);
+        assert!(app.presented.is_none(), "pan claimed the presented source");
+        let p1 = buf_identity(&job.buf);
+        assert_ne!(p1, p0, "second warm-up buffer is a distinct allocation");
+        assert_eq!(app.buffer_allocations, 2);
+        let allocs_after_warmup = app.buffer_allocations;
+        let mut stable = vec![p0, p1];
+        stable.sort();
+        let frame = frame_from_job(job, &pool, &mut orbit);
+        frame_tx.send(frame).unwrap();
+        app.handle_frame_ready_headless();
+        assert_eq!(buf_identity(&app.presented.as_ref().unwrap().buf), p1);
+        assert_eq!(app.pool.len(), 1);
+        assert_eq!(buf_identity(&app.pool[0]), p0);
+        assert_eq!(app.buffer_allocations, allocs_after_warmup);
+
+        // First stress pan in flight, then repeated rounds where 3 more input
+        // requests arrive while a job is out: all coalesce to one pending
+        // latest-view dispatch when the frame returns.
+        app.view.pan(1.0, 0.0);
+        let mut source_before = p1;
+        app.dispatch_job();
+        let mut job = job_rx.recv().expect("stress pan job");
+        assert_eq!(job.blit, Some((1, 0)));
+        assert_eq!(buf_identity(job.prev.as_ref().unwrap()), source_before);
+        assert!(app.presented.is_none());
+
+        for round in 0..6 {
+            assert!(app.job_in_flight && !app.dispatch_pending);
+            assert!(app.presented.is_none());
+            let job_buf = buf_identity(&job.buf);
+            assert!(stable.contains(&job_buf), "job buffer reallocated: {:?}", job_buf);
+            assert_eq!(job.buf.len(), (w * h) as usize);
+            assert_eq!(buf_identity(job.prev.as_ref().unwrap()), source_before);
+            assert_eq!(
+                job.blit,
+                Some(if round == 0 { (1, 0) } else { (3, 0) }),
+                "pending pan chains from the newly presented frame"
+            );
+
+            for _ in 0..3 {
+                app.view.pan(1.0, 0.0);
+                app.dispatch_job();
+                assert!(app.job_in_flight && app.dispatch_pending);
+                assert!(
+                    matches!(job_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+                    "queued a second job while one was in flight"
+                );
+                assert_eq!(app.buffer_allocations, allocs_after_warmup);
+                assert!(app.presented.is_none(), "blocked dispatch took the source");
+            }
+
+            let frame = frame_from_job(job, &pool, &mut orbit);
+            assert_eq!(buf_identity(&frame.buf), job_buf);
+            assert_eq!(buf_identity(frame.prev.as_ref().unwrap()), source_before);
+            frame_tx.send(frame).unwrap();
+            app.handle_frame_ready_headless();
+            // Pending flushed exactly one job for the latest view.
+            assert!(app.job_in_flight && !app.dispatch_pending);
+            let next_job = job_rx.recv().expect("flushed pending job");
+            assert!(matches!(job_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            assert!(same_view(&next_job.view, &app.view));
+            assert_eq!(next_job.blit, Some((3, 0)));
+            assert_eq!(buf_identity(next_job.prev.as_ref().unwrap()), job_buf);
+            assert_eq!(buf_identity(&next_job.buf), source_before);
+            assert_eq!(next_job.buf.len(), (w * h) as usize);
+            assert!(app.presented.is_none());
+            assert!(app.pool.is_empty());
+            assert_eq!(app.buffer_allocations, allocs_after_warmup);
+            job = next_job;
+            source_before = job_buf;
+        }
+
+        // Finish the last pan without issuing more requests: it becomes the
+        // presented frame, no pending job is flushed, and no buffer was
+        // allocated or lost along the way.
+        assert!(same_view(&job.view, &app.view));
+        let final_buf = buf_identity(&job.buf);
+        let final_prev = buf_identity(job.prev.as_ref().unwrap());
+        let frame = frame_from_job(job, &pool, &mut orbit);
+        frame_tx.send(frame).unwrap();
+        app.handle_frame_ready_headless();
+        assert!(!app.job_in_flight && !app.dispatch_pending);
+        assert!(matches!(job_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(app.buffer_allocations, allocs_after_warmup);
+        let presented = app.presented.as_ref().expect("final frame presented");
+        assert_eq!(buf_identity(&presented.buf), final_buf);
+        assert!(same_view(&presented.view, &app.view));
+        assert_eq!((presented.width, presented.height), (w, h));
+        assert_eq!(app.pool.len(), 1);
+        assert_eq!(buf_identity(&app.pool[0]), final_prev);
+        let mut fresh = vec![0u32; (w * h) as usize];
+        shade::render(&app.view, w, h, &mut fresh);
+        assert_eq!(presented.buf, fresh, "blit chain final pixels differ from fresh render");
+        let mut live = vec![buf_identity(&presented.buf), buf_identity(&app.pool[0])];
+        live.sort();
+        assert_eq!(live, stable, "buffer allocation set changed after warm-up");
+    }
+
+    /// WP-08 resize/pan lifecycle: a pan job claims `presented`; a resize
+    /// while it is in flight coalesces behind the gate (no new buffer, no
+    /// second job). When the stale old-size frame returns, both its buffer
+    /// and its blit source are recycled and one pending new-size full-res job
+    /// is flushed; the final frame is current-size and pixel-exact.
+    #[test]
+    fn resize_while_pan_in_flight_recycles_and_renders_new_size() {
+        let _lock = crate::shade::FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _globals = AppTestGlobals;
+        let mut app = App::default();
+        let (w, h) = (64u32, 48u32);
+        app.size = PhysicalSize::new(w, h);
+        let (job_tx, job_rx) = mpsc::channel::<Job>();
+        let (frame_tx, frame_rx) = mpsc::channel::<Frame>();
+        app.tx = Some(job_tx);
+        app.rx = Some(frame_rx);
+        let pool = build_pool(2);
+        let mut orbit = ReferenceOrbitN::new();
+
+        // Initial frame presented (P0).
+        app.dispatch_job();
+        let job = job_rx.recv().expect("initial job");
+        let p0 = buf_identity(&job.buf);
+        let frame = frame_from_job(job, &pool, &mut orbit);
+        frame_tx.send(frame).unwrap();
+        app.handle_frame_ready_headless();
+        assert_eq!(app.buffer_allocations, 1);
+
+        // Pan in flight claims P0 and allocates P1.
+        app.view.pan(1.0, 0.0);
+        app.dispatch_job();
+        let job = job_rx.recv().expect("pan job");
+        assert_eq!(job.blit, Some((1, 0)));
+        let p1 = buf_identity(&job.buf);
+        assert_ne!(p1, p0);
+        assert!(app.presented.is_none());
+        assert_eq!(app.buffer_allocations, 2);
+        let allocs_after_warmup = app.buffer_allocations;
+
+        // Resize while the pan job is still out.
+        app.size = PhysicalSize::new(48, 32);
+        app.dispatch_job();
+        assert!(app.job_in_flight && app.dispatch_pending);
+        assert_eq!(app.last_dispatch, Some((48, 32)));
+        assert!(matches!(job_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert!(app.presented.is_none());
+        assert_eq!(app.buffer_allocations, allocs_after_warmup);
+
+        // Stale old-size frame returns: recycle its buffer + blit source,
+        // flush the pending new-size full render immediately.
+        let frame = frame_from_job(job, &pool, &mut orbit);
+        frame_tx.send(frame).unwrap();
+        app.handle_frame_ready_headless();
+        assert!(app.job_in_flight && !app.dispatch_pending);
+        let job = job_rx.recv().expect("flushed resize job");
+        assert!(matches!(job_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!((job.width, job.height), (48, 32));
+        assert_eq!(job.step, app.view.scale);
+        assert!(same_view(&job.view, &app.view));
+        assert_eq!(job.blit, None, "resized frame cannot blit the old source");
+        assert!(job.prev.is_none());
+        assert!(app.presented.is_none());
+        assert_eq!(app.pool.len(), 1, "one stale buffer reused, the other recycled");
+        assert_eq!(app.buffer_allocations, allocs_after_warmup, "smaller frame reuses capacity");
+        let new_buf = buf_identity(&job.buf);
+        assert!(new_buf == p0 || new_buf == p1);
+        assert_eq!(job.buf.len(), (48 * 32) as usize);
+
+        let frame = frame_from_job(job, &pool, &mut orbit);
+        frame_tx.send(frame).unwrap();
+        app.handle_frame_ready_headless();
+        assert!(!app.job_in_flight && !app.dispatch_pending);
+        assert!(matches!(job_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(app.buffer_allocations, allocs_after_warmup);
+        let presented = app.presented.as_ref().expect("new-size frame presented");
+        assert_eq!((presented.width, presented.height), (48, 32));
+        assert!(same_view(&presented.view, &app.view));
+        assert_eq!(buf_identity(&presented.buf), new_buf);
+        assert_eq!(app.pool.len(), 1);
+        assert_eq!(
+            buf_identity(&app.pool[0]),
+            if new_buf == p0 { p1 } else { p0 }
+        );
+        let mut fresh = vec![0u32; (48 * 32) as usize];
+        shade::render(&app.view, 48, 32, &mut fresh);
+        assert_eq!(presented.buf, fresh, "post-resize frame differs from fresh render");
+    }
+
+    /// WP-08 settle lifecycle: a reduced moving frame in flight is superseded
+    /// by the settling full-res target. The stale reduced frame is recycled
+    /// (never presented, never stalls the gate), one pending full-res target
+    /// job is flushed on return, and the final presented frame equals a fresh
+    /// render of the target.
+    #[test]
+    fn settle_while_reduced_frame_in_flight_renders_full_res_target() {
+        let _lock = crate::shade::FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _globals = AppTestGlobals;
+        let mut app = App::default();
+        let (w, h) = (64u32, 48u32);
+        app.size = PhysicalSize::new(w, h);
+        let (job_tx, job_rx) = mpsc::channel::<Job>();
+        let (frame_tx, frame_rx) = mpsc::channel::<Frame>();
+        app.tx = Some(job_tx);
+        app.rx = Some(frame_rx);
+        let pool = build_pool(2);
+        let mut orbit = ReferenceOrbitN::new();
+
+        let mut target = app.view.clone();
+        target.zoom_at(1.0 / ZOOM_STEP, 32.0, 24.0, w, h);
+        app.target = target.clone();
+        app.moving_div = 2;
+        app.animating = true;
+        app.dispatch_job();
+        let job = job_rx.recv().expect("reduced moving job");
+        assert_eq!((job.width, job.height), (32, 24));
+        assert_eq!(job.step, app.view.scale * 2.0);
+        assert!(app.job_in_flight);
+        let allocs = app.buffer_allocations;
+        assert_eq!(allocs, 1);
+
+        // Settle arrives while the reduced job is still in flight.
+        app.view = app.target.clone();
+        app.animating = false;
+        app.dispatch_job();
+        assert!(app.job_in_flight && app.dispatch_pending);
+        assert_eq!(app.last_dispatch, Some((w, h)));
+        assert!(matches!(job_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(app.buffer_allocations, allocs);
+
+        // Reduced frame returns: stale, its buffer is recycled and grown for
+        // the pending full-res target dispatch.
+        let frame = frame_from_job(job, &pool, &mut orbit);
+        frame_tx.send(frame).unwrap();
+        app.handle_frame_ready_headless();
+        assert!(app.job_in_flight && !app.dispatch_pending);
+        let job = job_rx.recv().expect("flushed settle job");
+        assert!(matches!(job_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!((job.width, job.height), (w, h));
+        assert_eq!(job.step, app.target.scale);
+        assert!(same_view(&job.view, &app.target));
+        assert_eq!(job.blit, None);
+        assert!(job.prev.is_none());
+        assert!(app.presented.is_none());
+        assert_eq!(app.buffer_allocations, allocs + 1, "grew recycled buffer to full res");
+
+        let frame = frame_from_job(job, &pool, &mut orbit);
+        frame_tx.send(frame).unwrap();
+        app.handle_frame_ready_headless();
+        assert!(!app.job_in_flight && !app.dispatch_pending);
+        assert!(matches!(job_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        let presented = app.presented.as_ref().expect("settle frame presented");
+        assert_eq!((presented.width, presented.height), (w, h));
+        assert_eq!(presented.step, app.target.scale);
+        assert!(same_view(&presented.view, &app.target));
+        let mut fresh = vec![0u32; (w * h) as usize];
+        shade::render(&app.target, w, h, &mut fresh);
+        assert_eq!(presented.buf, fresh, "settle frame differs from fresh target render");
+    }
+
+    /// WP-08 animation lifecycle: worker frames complete slower than redraw
+    /// steps (every third step, deterministically, no sleeps), requests
+    /// coalesce behind the gate without ever queueing a second job, the
+    /// animation keeps its redraw schedule while moving, and the final
+    /// settled frame is full resolution and equals a fresh target render.
+    #[test]
+    fn animation_gate_coalesces_and_settles_on_fresh_target() {
+        let _lock = crate::shade::FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _globals = AppTestGlobals;
+        let mut app = App::default();
+        let (w, h) = (64u32, 48u32);
+        app.size = PhysicalSize::new(w, h);
+        let (job_tx, job_rx) = mpsc::channel::<Job>();
+        let (frame_tx, frame_rx) = mpsc::channel::<Frame>();
+        app.tx = Some(job_tx);
+        app.rx = Some(frame_rx);
+        let pool = build_pool(2);
+        let mut orbit = ReferenceOrbitN::new();
+
+        let mut target = app.view.clone();
+        target.zoom_at(1.0 / ZOOM_STEP, 40.0, 18.0, w, h);
+        app.target = target.clone();
+        app.begin_move();
+        let mut in_flight: Option<Job> = None;
+        let mut steps = 0u32;
+
+        while app.animating {
+            steps += 1;
+            assert!(steps < 1000, "animation did not settle");
+            // Fixed 1/60 s step: no wall-clock dependence or sleeps;
+            // landing snaps exactly to the target.
+            app.last_step = Some(Instant::now());
+            let settled = app.advance_animation(1.0 / 60.0);
+            // Mirror RedrawRequested's present -> dispatch -> flush order.
+            app.present_ready_headless();
+            if app.animating || settled {
+                app.dispatch_job();
+            }
+            app.flush_pending_dispatch();
+            if in_flight.is_none() {
+                in_flight = job_rx.try_recv().ok();
+            }
+            assert!(
+                matches!(job_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+                "more than one job in channel while animating"
+            );
+            if (steps % 3 == 0 || settled) && in_flight.is_some() {
+                let job = in_flight.take().unwrap();
+                let frame = frame_from_job(job, &pool, &mut orbit);
+                frame_tx.send(frame).unwrap();
+                app.handle_frame_ready_headless();
+                if in_flight.is_none() {
+                    in_flight = job_rx.try_recv().ok();
+                }
+                assert!(
+                    matches!(job_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+                    "FrameReady flushed more than one job"
+                );
+            }
+            if app.animating {
+                assert!(
+                    app.next_step(Instant::now()).is_some(),
+                    "animation lost its about_to_wait redraw schedule"
+                );
+            }
+        }
+
+        // Drain the settle job (and anything it coalesced) deterministically.
+        loop {
+            if in_flight.is_none() {
+                in_flight = match job_rx.try_recv() {
+                    Ok(job) => Some(job),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => panic!("job channel disconnected"),
+                };
+            }
+            let Some(job) = in_flight.take() else { break; };
+            let frame = frame_from_job(job, &pool, &mut orbit);
+            frame_tx.send(frame).unwrap();
+            app.handle_frame_ready_headless();
+            match job_rx.try_recv() {
+                Ok(next) => {
+                    assert!(in_flight.is_none());
+                    in_flight = Some(next);
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => panic!("job channel disconnected"),
+            }
+            assert!(
+                matches!(job_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+                "more than one job queued after settling"
+            );
+        }
+
+        assert!(!app.job_in_flight && !app.dispatch_pending);
+        assert!(!app.animating);
+        let presented = app.presented.as_ref().expect("settle frame presented");
+        assert_eq!((presented.width, presented.height), (w, h), "settle must be full res");
+        assert_eq!(presented.step, target.scale);
+        assert!(same_view(&presented.view, &target));
+        let mut fresh = vec![0u32; (w * h) as usize];
+        shade::render(&target, w, h, &mut fresh);
+        assert_eq!(presented.buf, fresh, "settled frame differs from fresh target render");
+    }
+
+    /// WP-08 cycling lifecycle: cycling frames are never drag blits, requests
+    /// while one is in flight coalesce behind the gate, the presented blit
+    /// source is preserved across cycling dispatches, buffers recycle, and
+    /// the final cycling frame equals a fresh render at the current phase.
+    #[test]
+    fn cycling_gate_keeps_presented_source_and_never_blits() {
+        let _lock = crate::shade::FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _globals = AppTestGlobals;
+        crate::palette::set_cycle_phase(0.0);
+        let mut app = App::default();
+        let (w, h) = (32u32, 24u32);
+        app.size = PhysicalSize::new(w, h);
+        let (job_tx, job_rx) = mpsc::channel::<Job>();
+        let (frame_tx, frame_rx) = mpsc::channel::<Frame>();
+        app.tx = Some(job_tx);
+        app.rx = Some(frame_rx);
+        let pool = build_pool(2);
+        let mut orbit = ReferenceOrbitN::new();
+
+        // Initial non-cycling frame presented as the blit source.
+        app.dispatch_job();
+        let job = job_rx.recv().expect("initial job");
+        let p0 = buf_identity(&job.buf);
+        let frame = frame_from_job(job, &pool, &mut orbit);
+        frame_tx.send(frame).unwrap();
+        app.handle_frame_ready_headless();
+        assert_eq!(buf_identity(&app.presented.as_ref().unwrap().buf), p0);
+
+        // Cycling on: job never blits and leaves presented intact.
+        app.cycling = true;
+        crate::palette::set_cycle_phase(100.0);
+        app.dispatch_job();
+        let job = job_rx.recv().expect("cycling job");
+        assert!(matches!(job_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(job.blit, None);
+        assert!(job.prev.is_none());
+        assert_eq!(buf_identity(&app.presented.as_ref().unwrap().buf), p0);
+        let p1 = buf_identity(&job.buf);
+        assert_ne!(p1, p0);
+        let allocs = app.buffer_allocations;
+        assert_eq!(allocs, 2);
+
+        // Phase advances while the frame is in flight: one pending request,
+        // no second job, presented source stays untouched.
+        crate::palette::set_cycle_phase(200.0);
+        app.dispatch_job();
+        assert!(app.job_in_flight && app.dispatch_pending);
+        assert!(matches!(job_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(buf_identity(&app.presented.as_ref().unwrap().buf), p0);
+        assert_eq!(app.buffer_allocations, allocs);
+
+        let frame = frame_from_job(job, &pool, &mut orbit);
+        frame_tx.send(frame).unwrap();
+        app.handle_frame_ready_headless();
+        let next = job_rx.recv().expect("flushed cycling job");
+        assert!(matches!(job_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(next.blit, None);
+        assert!(next.prev.is_none());
+        assert!(same_view(&next.view, &app.view));
+        assert_eq!(buf_identity(&next.buf), p0, "old presented source recycled into buf");
+        let presented_now = buf_identity(&app.presented.as_ref().unwrap().buf);
+        assert_eq!(presented_now, p1, "cycling job left the presented frame in place");
+        assert_eq!(app.buffer_allocations, allocs);
+
+        let frame = frame_from_job(next, &pool, &mut orbit);
+        frame_tx.send(frame).unwrap();
+        app.handle_frame_ready_headless();
+        assert!(!app.job_in_flight && !app.dispatch_pending);
+        assert!(matches!(job_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(app.buffer_allocations, allocs);
+        let presented = app.presented.as_ref().expect("cycling frame presented");
+        assert_eq!(buf_identity(&presented.buf), p0);
+        assert_eq!(app.pool.len(), 1);
+        assert_eq!(buf_identity(&app.pool[0]), p1);
+        crate::palette::set_cycle_phase(200.0);
+        let mut fresh = vec![0u32; (w * h) as usize];
+        shade::render(&app.view, w, h, &mut fresh);
+        assert_eq!(presented.buf, fresh, "cycling frame differs from fresh render");
+    }
+
+    /// WP-08 palette-swap lifecycle: swapping palettes while a pan job is in
+    /// flight coalesces behind the gate; the old-generation frame is
+    /// presented (its source recycled), the pending job sees the stale
+    /// generation and full-renders rather than blitting it, buffers recycle,
+    /// and the final presented frame is a fresh new-generation render.
+    #[test]
+    fn palette_swap_while_pan_in_flight_ends_at_fresh_new_gen_render() {
+        let _lock = crate::shade::FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _globals = AppTestGlobals;
+        crate::palette::reset_palette();
+        let mut app = App::default();
+        let (w, h) = (48u32, 32u32);
+        app.size = PhysicalSize::new(w, h);
+        let (job_tx, job_rx) = mpsc::channel::<Job>();
+        let (frame_tx, frame_rx) = mpsc::channel::<Frame>();
+        app.tx = Some(job_tx);
+        app.rx = Some(frame_rx);
+        let pool = build_pool(2);
+        let mut orbit = ReferenceOrbitN::new();
+
+        let gen0 = palette::palette_gen();
+        app.dispatch_job();
+        let job = job_rx.recv().expect("initial job");
+        let p0 = buf_identity(&job.buf);
+        let frame = frame_from_job(job, &pool, &mut orbit);
+        frame_tx.send(frame).unwrap();
+        app.handle_frame_ready_headless();
+        assert_eq!(app.presented.as_ref().unwrap().palette_gen, gen0);
+        assert_eq!(app.buffer_allocations, 1);
+
+        // Pan in flight; its render completes under gen0 but the FrameReady
+        // is delivered only after the main-thread palette swap.
+        app.view.pan(1.0, 0.0);
+        app.dispatch_job();
+        let job = job_rx.recv().expect("pan job");
+        assert_eq!(job.blit, Some((1, 0)));
+        assert!(app.presented.is_none());
+        let p1 = buf_identity(&job.buf);
+        assert_ne!(p1, p0);
+        let old_frame = frame_from_job(job, &pool, &mut orbit);
+        assert_eq!(old_frame.palette_gen, gen0);
+        let allocs = app.buffer_allocations;
+        assert_eq!(allocs, 2);
+
+        let gen1 = palette::randomize();
+        assert_ne!(gen1, gen0);
+        app.dispatch_job();
+        assert!(app.job_in_flight && app.dispatch_pending);
+        assert!(matches!(job_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(app.buffer_allocations, allocs);
+
+        // Old-gen frame returns: presented and its pan source recycled; the
+        // pending job must not blit old-generation pixels, and leaves the
+        // newly presented source on screen while it renders.
+        frame_tx.send(old_frame).unwrap();
+        app.handle_frame_ready_headless();
+        let new_job = job_rx.recv().expect("pending palette job");
+        assert!(matches!(job_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(new_job.palette_gen, gen1);
+        assert_eq!(new_job.blit, None, "old-generation presented frame must not blit");
+        assert!(new_job.prev.is_none());
+        assert_eq!(app.presented.as_ref().unwrap().palette_gen, gen0);
+        assert_eq!(buf_identity(&app.presented.as_ref().unwrap().buf), p1);
+        assert_eq!(buf_identity(&new_job.buf), p0, "pan source recycled into new render");
+        assert_eq!(app.buffer_allocations, allocs);
+
+        let new_frame = frame_from_job(new_job, &pool, &mut orbit);
+        assert_eq!(new_frame.palette_gen, gen1);
+        assert_eq!(new_frame.meta.palette_gen, gen1);
+        frame_tx.send(new_frame).unwrap();
+        app.handle_frame_ready_headless();
+        assert!(!app.job_in_flight && !app.dispatch_pending);
+        assert!(matches!(job_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(app.buffer_allocations, allocs);
+        let presented = app.presented.as_ref().expect("new-generation frame presented");
+        assert_eq!(presented.palette_gen, gen1);
+        assert_eq!(presented.meta.palette_gen, gen1);
+        assert_eq!(buf_identity(&presented.buf), p0);
+        assert_eq!(app.pool.len(), 1);
+        assert_eq!(buf_identity(&app.pool[0]), p1);
+        let mut fresh = vec![0u32; (w * h) as usize];
+        shade::render(&app.view, w, h, &mut fresh);
+        assert_eq!(presented.buf, fresh, "new-generation frame differs from fresh render");
+        palette::reset_palette();
+    }
+
+    /// WP-08 failure paths: a disconnected worker makes `send` fail; the
+    /// claimed presented frame (with metadata) and the job buffer must be
+    /// restored/recycled and the gate left open.
+    #[test]
+    fn send_failure_restores_presented_and_recycles_buffer() {
+        let _lock = crate::shade::FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _globals = AppTestGlobals;
+        let mut app = App::default();
+        let (w, h) = (32u32, 24u32);
+        app.size = PhysicalSize::new(w, h);
+        let (job_tx, job_rx) = mpsc::channel::<Job>();
+        drop(job_rx); // worker gone: send() fails
+        app.tx = Some(job_tx);
+        let base_view = app.view.clone();
+        let step = base_view.scale;
+        app.presented = Some(Presented {
+            view: base_view.clone(),
+            step,
+            width: w,
+            height: h,
+            palette_gen: palette::palette_gen(),
+            meta: shade::RenderMeta::default(),
+            buf: vec![9u32; (w * h) as usize],
+        });
+        app.view.pan(1.0, 0.0);
+        app.dispatch_job();
+        assert!(!app.job_in_flight);
+        assert!(!app.dispatch_pending);
+        assert_eq!(app.last_dispatch, None);
+        let presented = app.presented.as_ref().expect("presented restored after send failure");
+        assert!(same_view(&presented.view, &base_view));
+        assert_eq!(presented.step, step);
+        assert_eq!((presented.width, presented.height), (w, h));
+        assert_eq!(presented.palette_gen, palette::palette_gen());
+        assert_eq!(presented.buf, vec![9u32; (w * h) as usize]);
+        assert_eq!(app.pool.len(), 1, "failed job's destination buffer recycled");
+        assert_eq!(app.pool[0].len(), (w * h) as usize);
+    }
+
+    /// WP-08 unsendable requests (zero-size window or no worker sender) clear
+    /// a pending flag instead of wedging it or spinning.
+    #[test]
+    fn unsendable_dispatch_clears_pending_without_stalling() {
+        let mut app = App::default();
+        app.dispatch_pending = true;
+        app.dispatch_job(); // no tx
+        assert!(!app.dispatch_pending);
+        assert!(!app.job_in_flight);
+
+        let (job_tx, job_rx) = mpsc::channel::<Job>();
+        app.tx = Some(job_tx);
+        app.size = PhysicalSize::new(0, 0);
+        app.dispatch_pending = true;
+        app.dispatch_job();
+        assert!(!app.dispatch_pending);
+        assert!(!app.job_in_flight);
+        assert!(matches!(job_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
     }
 
     /// The hand-off restores a view exactly at any depth: both centres come
