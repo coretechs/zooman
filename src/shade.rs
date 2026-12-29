@@ -723,6 +723,8 @@ pub struct RenderMeta {
     pub norm_inv_bits: u64,
     pub seed_skip: u32,
     pub palette_gen: u64,
+    /// Color-cycle phase (f64 bits) the frame's palette was built at.
+    pub cycle_phase_bits: u64,
 }
 
 /// A sub-rectangle of a frame grid: columns `[cols.0, cols.1)` and rows
@@ -1216,7 +1218,11 @@ fn render_impl(
     #[cfg(test)]
     if crate::simd::group_trap() == 2 {
         return (
-            RenderMeta { palette_gen: crate::palette::palette_gen(), ..Default::default() },
+            RenderMeta {
+                palette_gen: palette.palette_gen(),
+                cycle_phase_bits: palette.cycle_phase_bits(),
+                ..Default::default()
+            },
             timings,
         );
     }
@@ -1329,7 +1335,8 @@ fn render_impl(
         norm_lo_bits: norm_lo.to_bits(),
         norm_inv_bits: norm_inv.to_bits(),
         seed_skip: seed_setup.skip,
-        palette_gen: crate::palette::palette_gen(),
+        palette_gen: palette.palette_gen(),
+        cycle_phase_bits: palette.cycle_phase_bits(),
     };
     // Frame-invariant AVX2 constants (palette inverse, retire configuration,
     // seed vectors, error coefficients) are built once per render; the row
@@ -8247,13 +8254,12 @@ mod tests {
 
     /// Regression (P2.1), deterministic shade-seam reproduction: changing
     /// the color-cycle phase changes the rendered pixels (the ramp offset
-    /// and interior tint are built into `Palette`), but `RenderMeta` has no
-    /// cycle-phase field, so two renders at different phases carry equal
-    /// metadata. Passing the old phase's metadata to `render_blit_in` at the
-    /// new phase therefore takes the identity-blit path and copies the stale
-    /// phase's pixels instead of rendering the frozen phase.
+    /// and interior tint are built into `Palette`) and now changes
+    /// `RenderMeta.cycle_phase_bits`. Passing the old phase's metadata to
+    /// `render_blit_in` at the new phase therefore fails the metadata check
+    /// and falls back to rendering the frozen phase instead of identity-
+    /// copying the stale phase's pixels.
     #[test]
-    #[ignore = "P2.1 bug: RenderMeta lacks cycle_phase; render_blit_in identity-copies stale-phase pixels"]
     fn cycle_phase_change_stale_blit_mismatch_meta() {
         let _lock = FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _globals = TestGlobals;
@@ -8289,9 +8295,20 @@ mod tests {
         crate::palette::set_cycle_phase(0.0);
 
         assert_ne!(prev, fresh, "the two cycle phases should render differently");
+        assert_eq!(prev_meta.palette_gen, fresh_meta.palette_gen);
         assert_eq!(
+            prev_meta.cycle_phase_bits,
+            0f64.to_bits(),
+            "phase-0 render must stamp phase 0"
+        );
+        assert_eq!(
+            fresh_meta.cycle_phase_bits,
+            2048f64.to_bits(),
+            "frozen render must stamp its own phase"
+        );
+        assert_ne!(
             prev_meta, fresh_meta,
-            "RenderMeta cannot distinguish the two cycle phases"
+            "RenderMeta must distinguish the two cycle phases"
         );
         assert_eq!(got_meta, fresh_meta);
         let differing = blitted.iter().zip(&fresh).filter(|(a, b)| a != b).count();
@@ -8302,17 +8319,15 @@ mod tests {
         );
     }
 
-    /// Regression (P2.1): `Palette::build` reads the global `cycle_phase`
-    /// twice — once for `phase_lut` and again inside `interior_color` — with
-    /// no snapshot. Concurrent phase changes can therefore tear a palette:
-    /// its ramp offset (`color`) from one phase and its interior tint from
-    /// the other. This stress test builds palettes while a bounded thread
-    /// toggles the phase between two known slots (with extra contention on
-    /// the override mutex `interior_color` locks, widening the window) and
-    /// checks that each built palette's `color(probe)` and `interior` agree
-    /// with the SAME reference phase.
+    /// Regression (P2.1): `Palette::build` captures the cycle phase once in
+    /// its snapshot and derives both `phase_lut` (ramp offset) and the
+    /// interior tint from that same value. Concurrent phase changes can no
+    /// longer tear a palette: this stress test builds palettes while a
+    /// bounded thread toggles the phase between two known slots (with extra
+    /// contention on the override mutex, widening any read gap) and checks
+    /// that each built palette's `color(probe)` and `interior` agree with the
+    /// SAME reference phase.
     #[test]
-    #[ignore = "P2.1 bug: Palette::build reads cycle_phase twice; concurrent phase change tears phase_lut vs interior"]
     fn palette_build_phase_snapshot_is_atomic() {
         let _lock = FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _globals = TestGlobals;
@@ -8385,16 +8400,15 @@ mod tests {
         );
     }
 
-    /// Regression (P2.1): `render_impl` builds its `Palette` early (line
-    /// ~1048) but computes `RenderMeta.palette_gen` by re-reading the global
-    /// generation after orbit/prepass/seed setup (~1318). A concurrent `C`
-    /// palette swap in that window stamps the NEW generation on pixels
-    /// rendered with the OLD gradient. This stress test renders the same view
-    /// while a bounded thread swaps palettes slowly enough that consecutive
-    /// frames share a generation; if one `RenderMeta` ever maps to two
-    /// different pixel hashes, metadata and pixels disagree.
+    /// Regression (P2.1): `Palette::build` captures the palette override
+    /// generation and `render_impl` stamps `RenderMeta.palette_gen` from that
+    /// same palette snapshot (never re-reading the global after building the
+    /// palette). A concurrent `C` palette swap can therefore never stamp one
+    /// generation on pixels rendered with another gradient. This stress test
+    /// renders the same view while a bounded thread swaps palettes slowly
+    /// enough that consecutive frames share a generation; if one `RenderMeta`
+    /// ever maps to two different pixel hashes, metadata and pixels disagree.
     #[test]
-    #[ignore = "P2.1 bug: RenderMeta.palette_gen is read after Palette::build; a concurrent randomize stamps a new gen on old-gradient pixels"]
     fn render_meta_palette_gen_matches_rendered_pixels() {
         let _lock = FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _globals = TestGlobals;
@@ -8411,9 +8425,9 @@ mod tests {
                     std::thread::sleep(std::time::Duration::from_micros(150));
                 }
             });
-            type MetaKey = (u64, u64, u32, u64);
+            type MetaKey = (u64, u64, u32, u64, u64);
             let key = |m: RenderMeta| -> MetaKey {
-                (m.norm_lo_bits, m.norm_inv_bits, m.seed_skip, m.palette_gen)
+                (m.norm_lo_bits, m.norm_inv_bits, m.seed_skip, m.palette_gen, m.cycle_phase_bits)
             };
             let mut seen: std::collections::HashMap<MetaKey, u64> =
                 std::collections::HashMap::new();
@@ -8640,6 +8654,7 @@ mod tests {
             RenderMeta { norm_lo_bits: meta.norm_lo_bits ^ 1, ..meta },
             RenderMeta { norm_inv_bits: meta.norm_inv_bits ^ 1, ..meta },
             RenderMeta { palette_gen: meta.palette_gen.wrapping_add(1), ..meta },
+            RenderMeta { cycle_phase_bits: meta.cycle_phase_bits ^ 1, ..meta },
             RenderMeta { seed_skip: meta.seed_skip.wrapping_add(1), ..meta },
         ];
         for (i, bad) in variants.into_iter().enumerate() {

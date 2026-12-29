@@ -336,11 +336,6 @@ struct Job {
     /// and may take a little longer.
     budget_ms: f64,
     buf: Vec<u32>,
-    /// The palette generation this job renders under ([`palette::palette_gen`]
-    /// at dispatch time), rode back on the [`Frame`] so the presented copy
-    /// carries it — the drag blit compares generations to reject a blit of
-    /// the pre-swap colors.
-    palette_gen: u64,
     /// Drag blit: the pixel offset `(dx, dy)` of this job's view against the
     /// previously presented frame — `new(x, y) = old(x + dx, y − dy)` — when
     /// the job is a pure integer-pixel pan of it (same size, same step, and
@@ -569,7 +564,7 @@ impl App {
                         work_ms,
                         view: job.view,
                         step: job.step,
-                        palette_gen: job.palette_gen,
+                        palette_gen: meta.palette_gen,
                         meta,
                         // The blit source rides back for recycling, whether
                         // or not the render ended up using it.
@@ -952,7 +947,6 @@ impl App {
             height: rh,
             budget_ms,
             buf,
-            palette_gen: palette::palette_gen(),
             blit,
             prev_meta,
             prev,
@@ -1016,8 +1010,10 @@ impl App {
         if p.width != rw || p.height != rh || p.step != step {
             return None;
         }
-        if p.palette_gen != palette::palette_gen() {
-            return None; // the pixels carry an older palette
+        let cur_gen = palette::palette_gen();
+        let cur_phase_bits = palette::cycle_phase().to_bits();
+        if p.palette_gen != cur_gen || p.meta.cycle_phase_bits != cur_phase_bits {
+            return None; // the pixels carry an older palette generation or phase
         }
         let dx_f = self.view.center_re.sub(&p.view.center_re).to_f64() / step;
         let dy_f = self.view.center_im.sub(&p.view.center_im).to_f64() / step;
@@ -2084,7 +2080,7 @@ mod app_tests {
             work_ms,
             view: job.view,
             step: job.step,
-            palette_gen: job.palette_gen,
+            palette_gen: meta.palette_gen,
             meta,
             prev: job.prev.take(),
         }
@@ -2327,7 +2323,6 @@ mod app_tests {
         let job = job_rx.recv().expect("a job");
         assert_eq!(job.blit, Some((4, -2)));
         assert_eq!(job.prev, Some(vec![7; (128 * 72) as usize]));
-        assert_eq!(job.palette_gen, palette::palette_gen());
         assert!(app.presented.is_none(), "the presented buffer rode the job");
         assert!(app.job_in_flight);
         finish_in_flight(&mut app);
@@ -2503,15 +2498,12 @@ mod app_tests {
     }
 
     /// Regression (P2.1): pressing A off freezes the color cycle and
-    /// dispatches a frame at the current phase. Because `RenderMeta` carries
-    /// no cycle phase, `blit_offset` accepts an identity blit (same view,
-    /// step, size and palette generation), `render_blit_in` sees equal
-    /// metadata and `seed_skip == 0`, and `pan_shift` copies the last
-    /// cycling frame's *old-phase* pixels over the frozen frame. The frame
-    /// presented at toggle-off must equal a fresh full render at the frozen
-    /// phase instead.
+    /// dispatches a frame at the current phase. `RenderMeta` stamps the
+    /// cycle phase its palette snapshot was built at, so `blit_offset`
+    /// rejects the presented frame's old-phase metadata as soon as the phase
+    /// changes; the toggle-off job full-renders the frozen phase and must
+    /// equal a fresh full render there.
     #[test]
-    #[ignore = "P2.1 bug: RenderMeta has no cycle phase; toggle-off identity-blits stale-phase pixels"]
     fn cycle_toggle_off_render_matches_fresh_frozen_phase() {
         let _lock = crate::shade::FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _globals = AppTestGlobals;
@@ -2547,7 +2539,10 @@ mod app_tests {
         app.dispatch_job();
         let mut job = job_rx.recv().expect("the toggle-off job");
         let used_blit = job.blit.is_some();
-        assert_eq!(job.palette_gen, old_meta.palette_gen);
+        assert!(
+            !used_blit,
+            "stale-phase presented frame must not qualify for a drag blit"
+        );
 
         // Execute the job exactly as `spawn_render_worker` does.
         let blit = job.blit;
@@ -2573,9 +2568,14 @@ mod app_tests {
         crate::palette::set_cycle_phase(0.0);
 
         assert_ne!(old, fresh, "phase 0 and phase 2048 should produce different pixels");
-        assert_eq!(
+        assert_eq!(old_meta.palette_gen, fresh_meta.palette_gen);
+        assert_ne!(
+            old_meta.cycle_phase_bits, fresh_meta.cycle_phase_bits,
+            "RenderMeta must distinguish the two phases"
+        );
+        assert_ne!(
             old_meta, fresh_meta,
-            "RenderMeta currently cannot distinguish the two phases"
+            "RenderMeta must differ when the cycle phase changes"
         );
         let differing = job.buf.iter().zip(&fresh).filter(|(a, b)| a != b).count();
         assert!(
@@ -2587,13 +2587,15 @@ mod app_tests {
 
     /// A cycling frame is never a drag blit: the view hasn't moved, so the
     /// blit would be a zero-offset copy of the *previous phase's* colors —
-    /// the phase change is what the render is for. (The palette generation
-    /// can't catch this: cycling doesn't change the gradient, only where
-    /// in the ramp each frame reads.) FLAG_LOCK for the presented stamp's
-    /// generation, as in `blit_offset_gates_the_pan`.
+    /// the phase change is what the render is for. And once the cycle is
+    /// toggled off at a new frozen phase, the phase stamp in `RenderMeta`
+    /// still rejects the old presented frame; the full render must match a
+    /// fresh render at the frozen phase.
     #[test]
     fn a_cycling_frame_is_never_a_blit() {
         let _lock = crate::shade::FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _globals = AppTestGlobals;
+        crate::palette::set_cycle_phase(0.0);
         let mut app = App::default();
         let (job_tx, job_rx) = mpsc::channel();
         app.tx = Some(job_tx);
@@ -2616,11 +2618,26 @@ mod app_tests {
         assert!(app.presented.is_some(), "cycling leaves the presented frame alone");
         assert!(app.job_in_flight);
         finish_in_flight(&mut app);
-        // Toggle off: the frozen phase's final frame blits like any pan.
+        // Toggle off after a real phase change: the presented phase-0 frame
+        // is stale, so the frozen-phase frame must full-render (no blit) and
+        // match a fresh render at the frozen phase.
+        crate::palette::set_cycle_phase(2048.0);
         app.cycling = false;
         app.dispatch_job();
         let job = job_rx.recv().expect("a job");
-        assert_eq!(job.blit, Some((0, 0)));
+        assert_eq!(job.blit, None, "stale-phase presented frame must not blit");
+        assert!(job.prev.is_none());
+        let pool = build_pool(2);
+        let mut orbit = ReferenceOrbitN::new();
+        let frame = frame_from_job(job, &pool, &mut orbit);
+        let mut fresh = vec![0u32; (128 * 72) as usize];
+        shade::render_extents(&app.view, step, 128, 72, &mut fresh);
+        assert_eq!(
+            frame.meta.cycle_phase_bits,
+            2048f64.to_bits(),
+            "frozen-phase frame stamps the new phase"
+        );
+        assert_eq!(frame.buf, fresh, "toggle-off frame differs from fresh frozen-phase render");
     }
 
     /// WP-08 stress/regression: view changes arriving faster than the worker
@@ -3168,7 +3185,6 @@ mod app_tests {
         app.handle_frame_ready_headless();
         let new_job = job_rx.recv().expect("pending palette job");
         assert!(matches!(job_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
-        assert_eq!(new_job.palette_gen, gen1);
         assert_eq!(new_job.blit, None, "old-generation presented frame must not blit");
         assert!(new_job.prev.is_none());
         assert_eq!(app.presented.as_ref().unwrap().palette_gen, gen0);

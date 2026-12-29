@@ -113,6 +113,35 @@ fn override_state() -> (u64, Option<[f64; 3]>) {
     }
 }
 
+/// One frame's captured palette globals: the override generation and phase
+/// offsets, plus the color-cycle phase. [`Palette::build`] captures this
+/// once and derives the LUT, phase offset, interior tint, and metadata stamp
+/// from the same values, so a concurrent swap or phase tick can never tear a
+/// frame between two generations/phases.
+#[derive(Clone, Copy)]
+struct PaletteSnapshot {
+    gen: u64,
+    override_d: Option<[f64; 3]>,
+    cycle_phase: f64,
+}
+
+impl PaletteSnapshot {
+    /// Read the override and cycle phase once each. Lock order is
+    /// `PALETTE_OVERRIDE` then the `CYCLE_PHASE` atomic (never the reverse;
+    /// the atomic takes no lock). The override lock is held only for these
+    /// two reads.
+    fn capture() -> Self {
+        let lock = PALETTE_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner());
+        let (gen, override_d) = match lock.as_ref() {
+            Some((g, d)) => (*g, Some(*d)),
+            None => (0, None),
+        };
+        let cycle_phase =
+            f64::from_bits(CYCLE_PHASE.load(std::sync::atomic::Ordering::Relaxed));
+        Self { gen, override_d, cycle_phase }
+    }
+}
+
 /// The current palette generation: 0 for the default depth blend, bumped by
 /// each [`randomize`]. Two consumers care: the LUT cache keys on it (a swap
 /// at the same depth must not return the previous ramp from cache), and the
@@ -136,10 +165,11 @@ fn next_phase(state: &mut u64) -> f64 {
 /// as the override the bake and interior tint use in place of the depth
 /// blend. Returns the new generation (see [`palette_gen`] for why it exists).
 pub fn randomize() -> u64 {
-    let gen = {
-        let lock = PALETTE_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner());
-        lock.as_ref().map_or(1, |(g, _)| g + 1)
-    };
+    // One critical section for the whole swap: read the generation, draw the
+    // phases, and install the new override while holding the lock, so two
+    // concurrent swaps cannot interleave and misorder their generations.
+    let mut lock = PALETTE_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner());
+    let gen = lock.as_ref().map_or(1, |(g, _)| g + 1);
     // The seed: wall-clock nanos, the process id, and the generation this
     // draw installs (mixed through a odd golden-ratio constant, so even two
     // swaps within one clock tick differ). No rand dependency for three
@@ -150,7 +180,7 @@ pub fn randomize() -> u64 {
         ^ ((std::process::id() as u64) << 32)
         ^ gen.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     let d = [next_phase(&mut state), next_phase(&mut state), next_phase(&mut state)];
-    *PALETTE_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = Some((gen, d));
+    *lock = Some((gen, d));
     gen
 }
 
@@ -169,10 +199,9 @@ pub fn reset_palette() {
 /// the toggle froze it. Zero when nothing has cycled. The atomic (f64
 /// in `to_bits`) is read by whichever thread builds the frame's palette.
 ///
-/// A frame's colors depend on the phase, so — unlike the generation, which
-/// tags *which* gradient a frame carries — the phase needs no stamp: the
-/// app gates the drag blit off entirely while cycling (the view hasn't
-/// moved; a blit would copy the previous phase's colors).
+/// A frame's colors depend on the phase; each [`Palette`] snapshots it once
+/// and exposes its bits so `RenderMeta` stamps the phase the pixels actually
+/// carry, letting the app reject stale-phase blits.
 static CYCLE_PHASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0f64.to_bits());
 
 /// Set the color-cycle phase (LUT slots).
@@ -204,6 +233,13 @@ pub struct Palette {
     /// stretch its escaped range across the ramp instead of a few slots.
     lo: f64,
     inv: f64,
+    /// Palette override generation this frame's LUT and interior tint were
+    /// built from (the snapshot [`Palette::build`] captured), stamped into
+    /// [`crate::shade::RenderMeta::palette_gen`].
+    gen: u64,
+    /// Color-cycle phase bits this frame was built at (the same snapshot),
+    /// stamped into [`crate::shade::RenderMeta::cycle_phase_bits`].
+    cycle_phase_bits: u64,
 }
 
 impl Palette {
@@ -215,14 +251,38 @@ impl Palette {
     /// therefore a few multiplies per entry instead of three trig calls,
     /// exact to within an f64 ulp — which matters because this runs on every
     /// rendered frame.
+    ///
+    /// The process-global override (generation and phase offsets) and
+    /// color-cycle phase are captured in one [`PaletteSnapshot`]; the LUT,
+    /// phase offset, interior tint, and metadata accessors all derive from
+    /// that same snapshot so a concurrent swap/phase change cannot tear the
+    /// frame.
     pub fn build(depth: f64) -> Self {
+        let snap = PaletteSnapshot::capture();
         Self {
-            lut: lut_for(depth),
-            phase_lut: depth * 0.13 * PALETTE_LUT as f64 + cycle_phase(),
-            interior: interior_color(depth),
+            lut: lut_for(depth, snap.gen, snap.override_d),
+            phase_lut: depth * 0.13 * PALETTE_LUT as f64 + snap.cycle_phase,
+            interior: interior_color_with(depth, snap.override_d, snap.cycle_phase),
             lo: 0.0,
             inv: PALETTE_STEP,
+            gen: snap.gen,
+            cycle_phase_bits: snap.cycle_phase.to_bits(),
         }
+    }
+
+    /// The palette generation this palette was built from (the snapshot's
+    /// generation). Used by the renderer to stamp frame metadata without
+    /// re-reading the process global.
+    #[inline]
+    pub(crate) fn palette_gen(&self) -> u64 {
+        self.gen
+    }
+
+    /// The color-cycle phase bits this palette was built at (the snapshot's
+    /// phase). Stamped into frame metadata so stale-phase blits are rejected.
+    #[inline]
+    pub(crate) fn cycle_phase_bits(&self) -> u64 {
+        self.cycle_phase_bits
     }
 
     /// Stretch the escape-count mapping: band phase `(sn - lo) * inv`. Used by
@@ -317,8 +377,7 @@ type LutCache = std::sync::Mutex<Option<((i64, u64), [u32; PALETTE_LUT])>>;
 
 static LUT_CACHE: LutCache = std::sync::Mutex::new(None);
 
-fn lut_for(depth: f64) -> [u32; PALETTE_LUT] {
-    let (gen, override_d) = override_state();
+fn lut_for(depth: f64, gen: u64, override_d: Option<[f64; 3]>) -> [u32; PALETTE_LUT] {
     let key = ((depth * LUT_BUCKET).floor() as i64, gen);
     {
         let cache = LUT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -410,12 +469,26 @@ fn palette_blend(depth: f64) -> CosinePalette {
 /// shifts, so the tint flows along with the exterior colors — the depth
 /// blend or a [`randomize`] override's phases, scaled down until its
 /// brightest channel is ~5% white.
+///
+/// [`Palette::build`] calls the snapshot-taking inner form; this wrapper
+/// captures one snapshot too so external/test callers cannot see a torn
+/// override/phase pair.
+#[allow(dead_code)] // test/reference wrapper; `Palette::build` uses the snapshot form
 pub(crate) fn interior_color(depth: f64) -> u32 {
-    let pal = match override_state().1 {
+    let snap = PaletteSnapshot::capture();
+    interior_color_with(depth, snap.override_d, snap.cycle_phase)
+}
+
+fn interior_color_with(
+    depth: f64,
+    override_d: Option<[f64; 3]>,
+    cycle_phase: f64,
+) -> u32 {
+    let pal = match override_d {
         Some(d) => CosinePalette { a: [0.5; 3], b: [0.5; 3], c: [1.0; 3], d },
         None => palette_blend(depth),
     };
-    let rgb = pal.eval(cycle_phase() / PALETTE_LUT as f64);
+    let rgb = pal.eval(cycle_phase / PALETTE_LUT as f64);
     let m = rgb.iter().cloned().fold(0.0f64, f64::max).max(1e-6);
     let k = 0.05 / m;
     pack_rgb(rgb[0] * k, rgb[1] * k, rgb[2] * k)
