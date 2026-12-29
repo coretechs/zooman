@@ -455,6 +455,56 @@ pub(crate) struct RowConsts {
     abs_dcy_v: std::arch::x86_64::__m256d,
 }
 
+/// Schedule for retirement sampling. `next_sample` is the next absolute
+/// iteration at which the old `is_multiple_of` test fired (`iter % p == 0`
+/// for periodic references, every 6 otherwise), computed once from the
+/// loop's starting `skip`; `u64::MAX` never fires (disabled retirement or
+/// `Some(0)`; `iter` is a `u32`). The hot loop only compares `iter` against
+/// `next_sample` and advances the target on the sampled iteration — no
+/// division or modulo.
+#[cfg(target_arch = "x86_64")]
+struct RetireSampler {
+    period: u64,
+    next_sample: u64,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl RetireSampler {
+    #[inline(always)]
+    fn new(period_p: Option<usize>, skip: u32, retire_on: bool) -> Self {
+        let period = if !retire_on {
+            0
+        } else {
+            match period_p {
+                Some(0) => 0,
+                Some(p) => p as u64,
+                None => 6,
+            }
+        };
+        if period == 0 {
+            return Self { period: 0, next_sample: u64::MAX };
+        }
+        let skip = skip as u64;
+        let rem = skip % period;
+        let next_sample = if rem == 0 {
+            skip
+        } else {
+            skip.saturating_add(period - rem)
+        };
+        Self { period, next_sample }
+    }
+
+    #[inline(always)]
+    fn due(&self, iter: u32) -> bool {
+        iter as u64 == self.next_sample
+    }
+
+    #[inline(always)]
+    fn advance(&mut self) {
+        self.next_sample = self.next_sample.saturating_add(self.period);
+    }
+}
+
 /// Eight adjacent pixels through the compacting perturbed delta loop, as
 /// two interleaved 4-lane AVX2+FMA chains. Each chain's delta recurrence
 /// is ~4 chained FMAs deep, so interleaving the two hides one chain's
@@ -597,6 +647,7 @@ pub(crate) unsafe fn shade_group_avx2(
     let retire_tol = consts.retire_tol;
     let period_p = consts.period_p;
     let retire_on = consts.retire_on;
+    let mut retire_sampler = RetireSampler::new(period_p, consts.skip, retire_on);
 
     let mut lane_iters = 0u32;
     #[cfg(test)]
@@ -731,78 +782,73 @@ pub(crate) unsafe fn shade_group_avx2(
         // Interior detection: stride-6 gap retirement (non-periodic
         // references) or the reference-period lock (periodic references).
         let mut retire_bits = 0u32;
-        if retire_on {
-            let sample = match period_p {
-                Some(p) => p > 0 && (iter as usize).is_multiple_of(p),
-                None => iter.is_multiple_of(6),
-            };
-            if sample {
-                let live_ret_a = safe_a;
-                let live_ret_b = safe_b;
-                if live_ret_a | live_ret_b != 0 {
-                    let mut rrv = [0.0f64; 8];
-                    let mut riv = [0.0f64; 8];
-                    let mut drv = [0.0f64; 8];
-                    let mut div = [0.0f64; 8];
-                    let mut ezv = [0.0f64; 8];
-                    _mm256_storeu_pd(rrv.as_mut_ptr(), rr_a);
-                    _mm256_storeu_pd(rrv[n_a..].as_mut_ptr(), rr_b);
-                    _mm256_storeu_pd(riv.as_mut_ptr(), ri_a);
-                    _mm256_storeu_pd(riv[n_a..].as_mut_ptr(), ri_b);
-                    _mm256_storeu_pd(drv.as_mut_ptr(), dre_a);
-                    _mm256_storeu_pd(drv[n_a..].as_mut_ptr(), dre_b);
-                    _mm256_storeu_pd(div.as_mut_ptr(), dzi_a);
-                    _mm256_storeu_pd(div[n_a..].as_mut_ptr(), dzi_b);
-                    _mm256_storeu_pd(ezv.as_mut_ptr(), ez_a);
-                    _mm256_storeu_pd(ezv[n_a..].as_mut_ptr(), ez_b);
-                    let tol = match period_p {
-                        Some(_) => PERIOD_TOL2,
-                        None => retire_tol,
-                    };
-                    let min_iter = match period_p {
-                        Some(p) => 2 * p as u32,
-                        None => 0,
-                    };
-                    let mut bits = live_ret_a | (live_ret_b << n_a);
-                    while bits != 0 {
-                        let k = bits.trailing_zeros() as usize;
-                        let o = orig[k] as usize;
-                        // A lane that would rebase this step must not be
-                        // retired from a stale previous sample.
-                        let zr = rrv[k] + drv[k];
-                        let zi = riv[k] + div[k];
-                        if zr * zr + zi * zi < drv[k] * drv[k] + div[k] * div[k] {
-                            ret_valid[o] = false;
-                            ret_last_gap[o] = f64::MAX;
-                            bits &= bits - 1;
-                            continue;
-                        }
-                        let dr = (rrv[k] - ret_rr[o]) + (drv[k] - ret_dr[o]);
-                        let di = (riv[k] - ret_ri[o]) + (div[k] - ret_di[o]);
-                        let gap2 = dr * dr + di * di;
-                        if ret_valid[o] && iter >= min_iter {
-                            let prev = ret_last_gap[o];
-                            if gap2 < tol
-                                && prev < f64::MAX
-                                && gap2 < prev
-                                && gap2 < prev * 0.5
-                                && ezv[k] <= 1e-9
-                            {
-                                retire_bits |= 1 << k;
-                            }
-                            ret_last_gap[o] = gap2;
-                        } else if ret_valid[o] && iter < min_iter {
-                            ret_last_gap[o] = gap2;
-                        }
-                        ret_rr[o] = rrv[k];
-                        ret_ri[o] = riv[k];
-                        ret_dr[o] = drv[k];
-                        ret_di[o] = div[k];
-                        ret_valid[o] = true;
+        if retire_sampler.due(iter) {
+            let live_ret_a = safe_a;
+            let live_ret_b = safe_b;
+            if live_ret_a | live_ret_b != 0 {
+                let mut rrv = [0.0f64; 8];
+                let mut riv = [0.0f64; 8];
+                let mut drv = [0.0f64; 8];
+                let mut div = [0.0f64; 8];
+                let mut ezv = [0.0f64; 8];
+                _mm256_storeu_pd(rrv.as_mut_ptr(), rr_a);
+                _mm256_storeu_pd(rrv[n_a..].as_mut_ptr(), rr_b);
+                _mm256_storeu_pd(riv.as_mut_ptr(), ri_a);
+                _mm256_storeu_pd(riv[n_a..].as_mut_ptr(), ri_b);
+                _mm256_storeu_pd(drv.as_mut_ptr(), dre_a);
+                _mm256_storeu_pd(drv[n_a..].as_mut_ptr(), dre_b);
+                _mm256_storeu_pd(div.as_mut_ptr(), dzi_a);
+                _mm256_storeu_pd(div[n_a..].as_mut_ptr(), dzi_b);
+                _mm256_storeu_pd(ezv.as_mut_ptr(), ez_a);
+                _mm256_storeu_pd(ezv[n_a..].as_mut_ptr(), ez_b);
+                let tol = match period_p {
+                    Some(_) => PERIOD_TOL2,
+                    None => retire_tol,
+                };
+                let min_iter = match period_p {
+                    Some(p) => 2 * p as u32,
+                    None => 0,
+                };
+                let mut bits = live_ret_a | (live_ret_b << n_a);
+                while bits != 0 {
+                    let k = bits.trailing_zeros() as usize;
+                    let o = orig[k] as usize;
+                    // A lane that would rebase this step must not be
+                    // retired from a stale previous sample.
+                    let zr = rrv[k] + drv[k];
+                    let zi = riv[k] + div[k];
+                    if zr * zr + zi * zi < drv[k] * drv[k] + div[k] * div[k] {
+                        ret_valid[o] = false;
+                        ret_last_gap[o] = f64::MAX;
                         bits &= bits - 1;
+                        continue;
                     }
+                    let dr = (rrv[k] - ret_rr[o]) + (drv[k] - ret_dr[o]);
+                    let di = (riv[k] - ret_ri[o]) + (div[k] - ret_di[o]);
+                    let gap2 = dr * dr + di * di;
+                    if ret_valid[o] && iter >= min_iter {
+                        let prev = ret_last_gap[o];
+                        if gap2 < tol
+                            && prev < f64::MAX
+                            && gap2 < prev
+                            && gap2 < prev * 0.5
+                            && ezv[k] <= 1e-9
+                        {
+                            retire_bits |= 1 << k;
+                        }
+                        ret_last_gap[o] = gap2;
+                    } else if ret_valid[o] && iter < min_iter {
+                        ret_last_gap[o] = gap2;
+                    }
+                    ret_rr[o] = rrv[k];
+                    ret_ri[o] = riv[k];
+                    ret_dr[o] = drv[k];
+                    ret_di[o] = div[k];
+                    ret_valid[o] = true;
+                    bits &= bits - 1;
                 }
             }
+            retire_sampler.advance();
         }
 
         let rm = certain_a
@@ -1284,6 +1330,39 @@ mod tests {
             let want: Vec<f64> = (0..4).filter(|k| m >> k & 1 == 0).map(|k| 10.0 + k as f64).collect();
             for (j, &w) in want.iter().enumerate() {
                 assert!((out[j] - w).abs() < 1e-12, "mask {m:#06}: lane {j} = {} want {w}", out[j]);
+            }
+        }
+    }
+
+    /// The loop's countdown sampler must fire on exactly the absolute
+    /// iterations the old `is_multiple_of` test did: period p for periodic
+    /// references, stride 6 for non-periodic, never for `Some(0)` or with
+    /// retirement disabled, including non-zero `skip`.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn retire_sample_schedule_matches_multiple_of() {
+        let periods: [Option<usize>; 10] =
+            [None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(5), Some(6), Some(7), Some(12)];
+        for period_p in periods {
+            for skip in 0..=40u32 {
+                for retire_on in [false, true] {
+                    let mut sampler = RetireSampler::new(period_p, skip, retire_on);
+                    for iter in skip..=skip + 80 {
+                        let old = retire_on
+                            && match period_p {
+                                Some(p) => p > 0 && (iter as usize) % p == 0,
+                                None => iter % 6 == 0,
+                            };
+                        assert_eq!(
+                            sampler.due(iter),
+                            old,
+                            "period {period_p:?} skip {skip} iter {iter} retire_on {retire_on}"
+                        );
+                        if sampler.due(iter) {
+                            sampler.advance();
+                        }
+                    }
+                }
             }
         }
     }
