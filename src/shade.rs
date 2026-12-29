@@ -2636,6 +2636,24 @@ mod tests {
     use crate::palette::interior_color;
     use std::time::Instant;
 
+    /// Restores every process-global render flag and the palette/cycle
+    /// globals to their defaults when a test unwinds, so a failed assertion
+    /// cannot leak state into a neighbouring test.
+    struct TestGlobals;
+    impl Drop for TestGlobals {
+        fn drop(&mut self) {
+            crate::palette::set_cycle_phase(0.0);
+            crate::palette::reset_palette();
+            set_adaptive_norm(true);
+            set_sa_skip(true);
+            set_bla(false);
+            set_distance_estimate(false);
+            set_analytic_interior(true);
+            set_simd_groups(true);
+            set_tail_f64(true);
+        }
+    }
+
     fn channels(p: u32) -> (u32, u32, u32) {
         ((p >> 16) & 0xFF, (p >> 8) & 0xFF, p & 0xFF)
     }
@@ -7645,6 +7663,393 @@ mod tests {
         assert_eq!(meta_off.seed_skip, 0);
         assert_eq!(hits[0], 1, "orbit cache should survive a seed-flag change");
         assert_eq!(hits[2], 0, "seed cache should be invalidated by its flag");
+    }
+
+    /// Regression (P2.1), deterministic shade-seam reproduction: changing
+    /// the color-cycle phase changes the rendered pixels (the ramp offset
+    /// and interior tint are built into `Palette`), but `RenderMeta` has no
+    /// cycle-phase field, so two renders at different phases carry equal
+    /// metadata. Passing the old phase's metadata to `render_blit_in` at the
+    /// new phase therefore takes the identity-blit path and copies the stale
+    /// phase's pixels instead of rendering the frozen phase.
+    #[test]
+    #[ignore = "P2.1 bug: RenderMeta lacks cycle_phase; render_blit_in identity-copies stale-phase pixels"]
+    fn cycle_phase_change_stale_blit_mismatch_meta() {
+        let _lock = FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _globals = TestGlobals;
+        use rayon::ThreadPoolBuilder;
+        let pool = ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let (w, h) = (32u32, 24u32);
+        let view = View::default();
+
+        crate::palette::set_cycle_phase(0.0);
+        let mut prev = vec![0u32; (w * h) as usize];
+        let prev_meta = render(&view, w, h, &mut prev);
+        assert_eq!(prev_meta.seed_skip, 0, "the stale-blit gate needs seed_skip == 0");
+
+        crate::palette::set_cycle_phase(2048.0);
+        let mut fresh = vec![0u32; (w * h) as usize];
+        let fresh_meta = render(&view, w, h, &mut fresh);
+
+        let mut blitted = vec![0u32; (w * h) as usize];
+        let mut orbit = ReferenceOrbitN::new();
+        let got_meta = render_blit_in(
+            &pool,
+            &mut orbit,
+            &view,
+            view.scale,
+            w,
+            h,
+            &prev,
+            prev_meta,
+            0,
+            0,
+            &mut blitted,
+        );
+        crate::palette::set_cycle_phase(0.0);
+
+        assert_ne!(prev, fresh, "the two cycle phases should render differently");
+        assert_eq!(
+            prev_meta, fresh_meta,
+            "RenderMeta cannot distinguish the two cycle phases"
+        );
+        assert_eq!(got_meta, fresh_meta);
+        let differing = blitted.iter().zip(&fresh).filter(|(a, b)| a != b).count();
+        assert!(
+            differing == 0,
+            "identity blit copied the pre-freeze phase over the frozen-phase frame ({differing}/{} pixels differ)",
+            fresh.len()
+        );
+    }
+
+    /// Regression (P2.1): `Palette::build` reads the global `cycle_phase`
+    /// twice — once for `phase_lut` and again inside `interior_color` — with
+    /// no snapshot. Concurrent phase changes can therefore tear a palette:
+    /// its ramp offset (`color`) from one phase and its interior tint from
+    /// the other. This stress test builds palettes while a bounded thread
+    /// toggles the phase between two known slots (with extra contention on
+    /// the override mutex `interior_color` locks, widening the window) and
+    /// checks that each built palette's `color(probe)` and `interior` agree
+    /// with the SAME reference phase.
+    #[test]
+    #[ignore = "P2.1 bug: Palette::build reads cycle_phase twice; concurrent phase change tears phase_lut vs interior"]
+    fn palette_build_phase_snapshot_is_atomic() {
+        let _lock = FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _globals = TestGlobals;
+        let depth = 0.7f64;
+        let phase_a = 0.0f64;
+        let phase_b = 2048.0f64;
+        let probe_sn = 3.25f64;
+
+        crate::palette::set_cycle_phase(phase_a);
+        let ref_a = Palette::build(depth);
+        crate::palette::set_cycle_phase(phase_b);
+        let ref_b = Palette::build(depth);
+        let a_color = ref_a.color(probe_sn);
+        let b_color = ref_b.color(probe_sn);
+        crate::palette::set_cycle_phase(phase_a);
+        assert_ne!(ref_a.interior, ref_b.interior, "test phases need distinct interior tints");
+        assert_ne!(a_color, b_color, "test phases need distinct ramp slots");
+
+        let stop = AtomicBool::new(false);
+        let start = Instant::now();
+        let mismatch = std::thread::scope(|s| {
+            let toggler = s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    crate::palette::set_cycle_phase(phase_b);
+                    crate::palette::set_cycle_phase(phase_a);
+                }
+            });
+            // interior_color takes PALETTE_OVERRIDE; contending on that
+            // mutex stretches the gap between build's two cycle_phase reads.
+            let mut lockers = Vec::new();
+            for _ in 0..2 {
+                lockers.push(s.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        std::hint::black_box(crate::palette::palette_gen());
+                    }
+                }));
+            }
+            let mut mismatch: Option<(u32, u32, u32)> = None;
+            for _ in 0..300_000 {
+                let pal = Palette::build(depth);
+                let c = pal.color(probe_sn);
+                let expected_interior = if c == a_color {
+                    Some(ref_a.interior)
+                } else if c == b_color {
+                    Some(ref_b.interior)
+                } else {
+                    None
+                };
+                if let Some(exp) = expected_interior {
+                    if pal.interior != exp {
+                        mismatch = Some((c, pal.interior, exp));
+                        break;
+                    }
+                }
+                if start.elapsed() > std::time::Duration::from_secs(5) {
+                    break;
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            let _ = toggler.join();
+            for h in lockers {
+                let _ = h.join();
+            }
+            mismatch
+        });
+        crate::palette::set_cycle_phase(0.0);
+        assert!(
+            mismatch.is_none(),
+            "torn Palette snapshot: ramp slot / interior tint from different phases: {mismatch:?}"
+        );
+    }
+
+    /// Regression (P2.1): `render_impl` builds its `Palette` early (line
+    /// ~1048) but computes `RenderMeta.palette_gen` by re-reading the global
+    /// generation after orbit/prepass/seed setup (~1318). A concurrent `C`
+    /// palette swap in that window stamps the NEW generation on pixels
+    /// rendered with the OLD gradient. This stress test renders the same view
+    /// while a bounded thread swaps palettes slowly enough that consecutive
+    /// frames share a generation; if one `RenderMeta` ever maps to two
+    /// different pixel hashes, metadata and pixels disagree.
+    #[test]
+    #[ignore = "P2.1 bug: RenderMeta.palette_gen is read after Palette::build; a concurrent randomize stamps a new gen on old-gradient pixels"]
+    fn render_meta_palette_gen_matches_rendered_pixels() {
+        let _lock = FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _globals = TestGlobals;
+        crate::palette::reset_palette();
+        crate::palette::set_cycle_phase(0.0);
+        let (w, h) = (24u32, 18u32);
+        let view = View::default();
+        let stop = AtomicBool::new(false);
+        let start = Instant::now();
+        let (mismatch, renders, distinct_metas) = std::thread::scope(|s| {
+            let swapper = s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    crate::palette::randomize();
+                    std::thread::sleep(std::time::Duration::from_micros(150));
+                }
+            });
+            type MetaKey = (u64, u64, u32, u64);
+            let key = |m: RenderMeta| -> MetaKey {
+                (m.norm_lo_bits, m.norm_inv_bits, m.seed_skip, m.palette_gen)
+            };
+            let mut seen: std::collections::HashMap<MetaKey, u64> =
+                std::collections::HashMap::new();
+            let mut mismatch: Option<(MetaKey, u64, u64)> = None;
+            let mut buf = vec![0u32; (w * h) as usize];
+            let mut renders = 0usize;
+            while renders < 5000 && start.elapsed() < std::time::Duration::from_secs(5) {
+                let meta = render(&view, w, h, &mut buf);
+                let meta_key = key(meta);
+                let hash = buf.iter().fold(1469598103934665603u64, |acc, &p| {
+                    (acc ^ p as u64).wrapping_mul(1099511628211)
+                });
+                if let Some(&old_hash) = seen.get(&meta_key) {
+                    if old_hash != hash {
+                        mismatch = Some((meta_key, old_hash, hash));
+                        break;
+                    }
+                } else {
+                    seen.insert(meta_key, hash);
+                }
+                renders += 1;
+            }
+            stop.store(true, Ordering::Relaxed);
+            let _ = swapper.join();
+            (mismatch, renders, seen.len())
+        });
+        crate::palette::reset_palette();
+        crate::palette::set_cycle_phase(0.0);
+        assert!(
+            mismatch.is_none(),
+            "same RenderMeta produced two pixel hashes ({renders} renders, {distinct_metas} distinct metas): {mismatch:?}"
+        );
+        assert!(renders >= 20, "too few renders ({renders}) to exercise the race");
+    }
+
+    /// Regression (P1.3): a d=2 moving frame (`step = 2 * scale`) followed
+    /// by its full-res d=1 settle frame (`step = scale`) of the same view
+    /// should reuse the reference orbit (and pre-pass) cache. Today
+    /// `OrbitKey` is keyed on `frac_for_scale(step)`, which changes with the
+    /// divisor even though the centre's fixed-point grid already provides a
+    /// finer `coord_frac`; the settle frame rebuilds the orbit instead of
+    /// hitting the cache.
+    #[test]
+    #[ignore = "P1.3 bug: OrbitKey includes frac_for_scale(step); d=2 -> d=1 settle rebuilds the orbit"]
+    fn orbit_cache_survives_reduced_to_full_settle() {
+        let _lock = FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _globals = TestGlobals;
+        set_adaptive_norm(true);
+        set_sa_skip(true);
+        use rayon::ThreadPoolBuilder;
+        let pool = ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let (w, h) = (96u32, 64u32);
+        let (rw, rh) = (w / 2, h / 2);
+        let view = View::new(-0.75, 0.1, 1e-6);
+        let mut orbit = ReferenceOrbitN::new();
+        let mut moving = vec![0u32; (rw * rh) as usize];
+        let mut settle = vec![0u32; (w * h) as usize];
+
+        let _ = setup_cache_hits();
+        render_extents_in(&pool, &mut orbit, &view, view.scale * 2.0, rw, rh, &mut moving);
+        let first = setup_cache_hits();
+        assert_eq!(first, [0, 0, 0], "first render must miss every cache");
+
+        render_extents_in(&pool, &mut orbit, &view, view.scale, w, h, &mut settle);
+        let second = setup_cache_hits();
+        let mut fresh = vec![0u32; (w * h) as usize];
+        render(&view, w, h, &mut fresh);
+        assert_eq!(settle, fresh, "settle pixels differ from a fresh render");
+        assert_eq!(
+            second[0], 1,
+            "d=2 -> d=1 settle rebuilt the orbit instead of hitting the cache (hits: {second:?})"
+        );
+    }
+
+    /// Active gate for the WP-04/P1.3 fix: building an orbit with the
+    /// coarser step-derived frac or the effective coordinate frac (the
+    /// centre's grid) must produce bit-identical orbit/seed arrays. The
+    /// centre addition aligns each state onto the finer grid after step 0,
+    /// so the two grids only differ in metadata today.
+    #[test]
+    fn orbit_build_effective_frac_matches_floor_frac() {
+        let _lock = FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _globals = TestGlobals;
+        let view = View::new(-0.75, 0.1, 1e-6);
+        let max_iter = view.max_iter();
+        let step_frac = frac_for_scale(view.scale * 2.0);
+        let coord_frac = view.center_re.frac.max(view.center_im.frac).max(step_frac);
+        assert!(step_frac < coord_frac, "test needs a coarser step frac than the centre grid");
+        let mut coarse = ReferenceOrbitN::new();
+        let mut fine = ReferenceOrbitN::new();
+        coarse.build_into(&view.center_re, &view.center_im, max_iter, step_frac);
+        fine.build_into(&view.center_re, &view.center_im, max_iter, coord_frac);
+        assert_eq!(coarse.stored_len(), fine.stored_len());
+        assert_eq!(coarse.wild_from, fine.wild_from);
+        assert_eq!(coarse.period, fine.period);
+        assert_eq!(coarse.cycle_start, fine.cycle_start);
+        assert_eq!(coarse.cycle_len, fine.cycle_len);
+        assert_eq!(coarse.bail_from, fine.bail_from);
+        assert_eq!(coarse.cycle_err.to_bits(), fine.cycle_err.to_bits());
+        let n = coarse.stored_len();
+        assert_eq!(&coarse.zre[..n], &fine.zre[..n], "zre differs across frac grids");
+        assert_eq!(&coarse.zim[..n], &fine.zim[..n], "zim differs across frac grids");
+        assert_eq!(&coarse.zre2[..n], &fine.zre2[..n], "zre2 differs across frac grids");
+        assert_eq!(&coarse.zim2[..n], &fine.zim2[..n], "zim2 differs across frac grids");
+        assert_eq!(&coarse.seed_re[..n], &fine.seed_re[..n], "seed_re differs across frac grids");
+        assert_eq!(&coarse.seed_im[..n], &fine.seed_im[..n], "seed_im differs across frac grids");
+    }
+
+    /// Active drag-blit geometry coverage for odd framebuffers and 1-pixel
+    /// horizontal/vertical/diagonal pans: the blitted frame must match a
+    /// full render of the panned view at the parity tolerance, proving the
+    /// shifted body and exposed odd-width strip tile without gaps or column
+    /// misalignment.
+    #[test]
+    fn blit_geometry_odd_widths_and_unit_pans() {
+        let _lock = FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _globals = TestGlobals;
+        set_adaptive_norm(true);
+        set_sa_skip(false);
+        use rayon::ThreadPoolBuilder;
+        let pool = ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let views = [
+            View::new(0.3221, 0.0493, crate::view::BASE_SCALE),
+            View::default(),
+        ];
+        let sizes = [(33u32, 21u32), (31u32, 17u32)];
+        let pans = [
+            (1.0f64, 0.0f64),
+            (0.0, 1.0),
+            (1.0, 1.0),
+            (-1.0, 1.0),
+            (0.0, -1.0),
+            (-1.0, -1.0),
+            (5.0, -3.0),
+            (-7.0, 4.0),
+        ];
+        for view in views {
+            for &(w, h) in &sizes {
+                for &(dpx, dpy) in &pans {
+                    let mut panned = view.clone();
+                    panned.pan(dpx, dpy);
+                    let mut prev = vec![0u32; (w * h) as usize];
+                    let mut full = vec![0u32; (w * h) as usize];
+                    let mut blitted = vec![0u32; (w * h) as usize];
+                    let prev_meta = render(&view, w, h, &mut prev);
+                    render(&panned, w, h, &mut full);
+                    let mut orbit = ReferenceOrbitN::new();
+                    render_blit_in(
+                        &pool,
+                        &mut orbit,
+                        &panned,
+                        view.scale,
+                        w,
+                        h,
+                        &prev,
+                        prev_meta,
+                        dpx as i64,
+                        (-dpy) as i64,
+                        &mut blitted,
+                    );
+                    let frac = near_fraction(&blitted, &full);
+                    assert!(
+                        frac > 0.999,
+                        "{}x{} pan ({dpx}, {dpy}): odd-size blit matched {:.4}%",
+                        w,
+                        h,
+                        frac * 100.0
+                    );
+                }
+            }
+        }
+        set_sa_skip(true);
+    }
+
+    /// Active metadata gate coverage: every field `RenderMeta` carries must
+    /// reject an identity blit when it differs from the frame's metadata,
+    /// falling back to a full render that equals a fresh render exactly.
+    #[test]
+    fn blit_meta_mismatch_fields_fall_back_to_full_render() {
+        let _lock = FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _globals = TestGlobals;
+        set_adaptive_norm(true);
+        set_sa_skip(false);
+        use rayon::ThreadPoolBuilder;
+        let pool = ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let (w, h) = (32u32, 24u32);
+        let view = View::new(0.3221, 0.0493, crate::view::BASE_SCALE);
+        let mut prev = vec![0u32; (w * h) as usize];
+        let mut full = vec![0u32; (w * h) as usize];
+        let meta = render(&view, w, h, &mut prev);
+        render(&view, w, h, &mut full);
+        let variants = [
+            RenderMeta { norm_lo_bits: meta.norm_lo_bits ^ 1, ..meta },
+            RenderMeta { norm_inv_bits: meta.norm_inv_bits ^ 1, ..meta },
+            RenderMeta { palette_gen: meta.palette_gen.wrapping_add(1), ..meta },
+            RenderMeta { seed_skip: meta.seed_skip.wrapping_add(1), ..meta },
+        ];
+        for (i, bad) in variants.into_iter().enumerate() {
+            assert_ne!(bad, meta, "variant {i} must differ from the frame metadata");
+            let mut out = vec![0u32; (w * h) as usize];
+            let mut orbit = ReferenceOrbitN::new();
+            let got = render_blit_in(
+                &pool, &mut orbit, &view, view.scale, w, h, &prev, bad, 0, 0, &mut out,
+            );
+            assert_eq!(got, meta, "variant {i}: mismatched meta leaked into the frame meta");
+            assert_eq!(out, full, "variant {i}: mismatched meta blitted instead of re-rendering");
+        }
+        // Matching metadata still takes the identity blit (same pixels as a
+        // fresh render because the view did not move).
+        let mut out = vec![0u32; (w * h) as usize];
+        let mut orbit = ReferenceOrbitN::new();
+        render_blit_in(
+            &pool, &mut orbit, &view, view.scale, w, h, &prev, meta, 0, 0, &mut out,
+        );
+        assert_eq!(out, full);
+        set_sa_skip(true);
     }
 
     /// The fast direct path (`shade` -> dynamic-limb `shade_fixed`) matches

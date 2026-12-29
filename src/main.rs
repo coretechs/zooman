@@ -1896,6 +1896,16 @@ mod sim_tests {
 mod app_tests {
     use super::*;
 
+    /// Restores process-global palette/cycle state when a test unwinds, so a
+    /// failed assertion cannot leak a phase or override into its neighbours.
+    struct AppTestGlobals;
+    impl Drop for AppTestGlobals {
+        fn drop(&mut self) {
+            crate::palette::set_cycle_phase(0.0);
+            crate::palette::reset_palette();
+        }
+    }
+
     /// Reference mapping: dst[y][x] = src[floor(y*sh/dh)][floor(x*sw/dw)].
     fn blit_reference(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u32> {
         (0..dh)
@@ -2173,6 +2183,201 @@ mod app_tests {
         assert_eq!(identity, Some((0, 0)), "the presented frame blits before the swap");
         assert_eq!(stale, None, "the swap orphaned the presented colors");
         assert_eq!(fresh, Some((0, 0)), "the recolored frame blits again");
+    }
+
+    /// Regression (P2.8): a moving reduced job must cover the view's extent
+    /// in BOTH axes. With `w = 5, h = 4, d = 2` the reduced buffer is
+    /// `ceil(5/2) x ceil(4/2) = 3 x 2`; deriving `step` from the width alone
+    /// (`scale * 5/3`) gives a vertical span of only `2 * 5/3 * scale =
+    /// 10/3 * scale < 4 * scale`, cropping the bottom of the window. The
+    /// step must be `scale * max(w/rw, h/rh)`, like `screenshot_step`.
+    #[test]
+    #[ignore = "P2.8 bug: dispatch_job derives the reduced step from width only; 5x4 d=2 crops vertically"]
+    fn odd_reduced_moving_job_covers_full_extent() {
+        let mut app = App::default();
+        let (job_tx, job_rx) = mpsc::channel();
+        app.tx = Some(job_tx);
+        app.size = PhysicalSize::new(5, 4);
+        app.moving_div = 2;
+        app.animating = true;
+        app.dispatch_job();
+        let job = job_rx.recv().expect("a reduced moving job");
+        assert_eq!((job.width, job.height), (3, 2), "ceil(5/2) x ceil(4/2)");
+
+        let scale = app.view.scale;
+        let want_step = scale * (5.0f64 / 3.0).max(4.0f64 / 2.0);
+        assert!(
+            (job.step - want_step).abs() <= want_step * 1e-12,
+            "width-only step {} differs from max-extent step {}",
+            job.step,
+            want_step
+        );
+        assert!(
+            job.step * job.width as f64 >= scale * 5.0,
+            "reduced frame covers {:.6e} horizontally, needs {:.6e}",
+            job.step * job.width as f64,
+            scale * 5.0
+        );
+        assert!(
+            job.step * job.height as f64 >= scale * 4.0,
+            "reduced frame covers {:.6e} vertically, needs {:.6e} (cropped)",
+            job.step * job.height as f64,
+            scale * 4.0
+        );
+    }
+
+    /// Active guard for the extent rule on exactly divisible (even) sizes,
+    /// where width-only and max-extent steps coincide today. Ensures the P2.8
+    /// fix keeps the common moving-frame geometry unchanged.
+    #[test]
+    fn reduced_job_geometry_covers_extent_for_divisible_sizes() {
+        for &(w, h, d) in &[(128u32, 72u32, 2u32), (320, 180, 4)] {
+            let mut app = App::default();
+            let (job_tx, job_rx) = mpsc::channel();
+            app.tx = Some(job_tx);
+            app.size = PhysicalSize::new(w, h);
+            app.moving_div = d;
+            app.animating = true;
+            app.dispatch_job();
+            let job = job_rx.recv().expect("a reduced moving job");
+            assert_eq!((job.width, job.height), (w / d, h / d));
+            let scale = app.view.scale;
+            let want = scale * (w as f64 / job.width as f64).max(h as f64 / job.height as f64);
+            assert!((job.step - want).abs() <= want * 1e-12);
+            assert!(job.step * job.width as f64 >= scale * w as f64);
+            assert!(job.step * job.height as f64 >= scale * h as f64);
+        }
+    }
+
+    /// Active geometry coverage for odd framebuffers and lucky whole-pixel
+    /// pans: the drag-blit gate must accept horizontal, vertical and diagonal
+    /// 1-pixel pans (and larger odd pans) on a presented odd-sized frame,
+    /// with the `new(x, y) = old(x + dx, y - dy)` signs, while still rejecting
+    /// whole-frame shifts, size/step mismatches and sub-pixel nudges.
+    #[test]
+    fn blit_offset_unit_diagonal_pans_on_odd_size() {
+        let _lock = crate::shade::FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _globals = AppTestGlobals;
+        let mut app = App::default();
+        let (w, h) = (33u32, 21u32);
+        let step = app.view.scale;
+        app.presented = Some(Presented {
+            view: app.view.clone(),
+            step,
+            width: w,
+            height: h,
+            palette_gen: palette::palette_gen(),
+            meta: shade::RenderMeta::default(),
+            buf: vec![0; (w * h) as usize],
+        });
+        let base = app.view.clone();
+        for &(dpx, dpy) in &[(1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (-1.0, 1.0), (0.0, -1.0), (-1.0, -1.0), (5.0, -3.0)] {
+            let mut panned = base.clone();
+            panned.pan(dpx, dpy);
+            app.view = panned;
+            assert_eq!(
+                app.blit_offset(w, h, step),
+                Some((dpx as i64, -dpy as i64)),
+                "panel ({dpx}, {dpy}) on {w}x{h}"
+            );
+        }
+        // Whole-frame shift still falls back to a full render.
+        let mut far = base.clone();
+        far.pan(w as f64, 0.0);
+        app.view = far;
+        assert_eq!(app.blit_offset(w, h, step), None);
+        // Sub-pixel nudge, size mismatch and step mismatch still reject.
+        app.view = base.clone();
+        let mut nudged = base.clone();
+        nudged.pan(0.25, 0.0);
+        app.view = nudged;
+        assert_eq!(app.blit_offset(w, h, step), None);
+        app.view = base.clone();
+        assert_eq!(app.blit_offset(w - 1, h, step), None);
+        assert_eq!(app.blit_offset(w, h, step * 2.0), None);
+    }
+
+    /// Regression (P2.1): pressing A off freezes the color cycle and
+    /// dispatches a frame at the current phase. Because `RenderMeta` carries
+    /// no cycle phase, `blit_offset` accepts an identity blit (same view,
+    /// step, size and palette generation), `render_blit_in` sees equal
+    /// metadata and `seed_skip == 0`, and `pan_shift` copies the last
+    /// cycling frame's *old-phase* pixels over the frozen frame. The frame
+    /// presented at toggle-off must equal a fresh full render at the frozen
+    /// phase instead.
+    #[test]
+    #[ignore = "P2.1 bug: RenderMeta has no cycle phase; toggle-off identity-blits stale-phase pixels"]
+    fn cycle_toggle_off_render_matches_fresh_frozen_phase() {
+        let _lock = crate::shade::FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _globals = AppTestGlobals;
+        let mut app = App::default();
+        let (w, h) = (32u32, 24u32);
+        app.size = PhysicalSize::new(w, h);
+        let (job_tx, job_rx) = mpsc::channel();
+        app.tx = Some(job_tx);
+        let pool = build_pool(2);
+        let mut orbit = ReferenceOrbitN::new();
+        let step = app.view.scale;
+
+        // The last frame on screen while cycling: rendered at phase 0.
+        crate::palette::set_cycle_phase(0.0);
+        let mut old = vec![0u32; (w * h) as usize];
+        let old_meta = shade::render_extents(&app.view, step, w, h, &mut old);
+        assert_eq!(old_meta.seed_skip, 0, "the stale-blit gate needs an unseeded frame");
+        app.presented = Some(Presented {
+            view: app.view.clone(),
+            step,
+            width: w,
+            height: h,
+            palette_gen: old_meta.palette_gen,
+            meta: old_meta,
+            buf: old.clone(),
+        });
+
+        // The cycle advances, then A toggles the cycle off (freezing phase
+        // 2048) and dispatches the settling frame.
+        crate::palette::set_cycle_phase(2048.0);
+        app.cycling = true;
+        app.cycling = false;
+        app.dispatch_job();
+        let mut job = job_rx.recv().expect("the toggle-off job");
+        let used_blit = job.blit.is_some();
+        assert_eq!(job.palette_gen, old_meta.palette_gen);
+
+        // Execute the job exactly as `spawn_render_worker` does.
+        let blit = job.blit;
+        let prev = job.prev.take();
+        let prev_meta = job.prev_meta;
+        match (blit, prev.as_deref(), prev_meta) {
+            (Some((dx, dy)), Some(src), Some(pm)) => {
+                shade::render_blit_in(
+                    &pool, &mut orbit, &job.view, job.step, job.width, job.height, src, pm, dx, dy,
+                    &mut job.buf,
+                );
+            }
+            _ => {
+                shade::render_extents_in(
+                    &pool, &mut orbit, &job.view, job.step, job.width, job.height, &mut job.buf,
+                );
+            }
+        }
+
+        // A fresh full render at the frozen phase.
+        let mut fresh = vec![0u32; (w * h) as usize];
+        let fresh_meta = shade::render_extents(&app.view, step, w, h, &mut fresh);
+        crate::palette::set_cycle_phase(0.0);
+
+        assert_ne!(old, fresh, "phase 0 and phase 2048 should produce different pixels");
+        assert_eq!(
+            old_meta, fresh_meta,
+            "RenderMeta currently cannot distinguish the two phases"
+        );
+        let differing = job.buf.iter().zip(&fresh).filter(|(a, b)| a != b).count();
+        assert!(
+            differing == 0,
+            "toggle-off frame carried stale phase pixels (blit={used_blit}, {differing}/{} pixels differ)",
+            fresh.len()
+        );
     }
 
     /// A cycling frame is never a drag blit: the view hasn't moved, so the
