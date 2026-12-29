@@ -9,8 +9,8 @@
 //!   * C ............... swap to a random color palette
 //!   * A ............... toggle the slow color cycle
 //!   * S ............... prompt for a screenshot resolution (1080p to 4K,
-//!                      Enter for the 3200x2000 default) and save it to the
-//!                      user's home directory
+//!     Enter for the 3200x2000 default) and save it to the user's home
+//!     directory
 //!   * Esc / Q ......... quit
 //!
 //! Rendering is done on the CPU with unbounded-precision fixed-point

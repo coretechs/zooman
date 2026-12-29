@@ -830,6 +830,75 @@ pub fn render_blit_in(
     )
 }
 
+/// Exact inputs that define the reference orbit build. Comparing the fixed-
+/// point centres and grid makes the cache safe for pan/zoom: only an
+/// identical centre/max_iter/frac reuses the stored orbit.
+#[derive(Clone, Copy, PartialEq)]
+struct OrbitKey {
+    center_re: FxN,
+    center_im: FxN,
+    max_iter: u32,
+    frac: u32,
+}
+
+/// Inputs of the adaptive escape-window pre-pass: the orbit above plus the
+/// view scale (the sample grid's complex span). Resolution, motion divisor
+/// and palette phase do not change the sampled points, so cycling frames and
+/// resizes reuse this pass.
+#[derive(Clone, Copy, PartialEq)]
+struct WindowKey {
+    orbit: OrbitKey,
+    scale_bits: u64,
+}
+
+/// Inputs of the series-approximation seed decision and its rigorous error
+/// setup. Includes the re-sweep knobs because they are process-global test
+/// hooks that can change between renders of the same orbit.
+#[derive(Clone, Copy, PartialEq)]
+struct SeedKey {
+    orbit: OrbitKey,
+    direct: bool,
+    width: u32,
+    height: u32,
+    step_bits: u64,
+    sa_skip: bool,
+    sa_override: u32,
+    sa_bmax_override: u64,
+    sa_margin_override: u64,
+    sa_lin_tol2_override: u64,
+}
+
+/// Result of [`setup_seed`] cached beside the orbit.
+#[derive(Clone, Copy)]
+struct SeedSetup {
+    skip: u32,
+    seed_re: f64,
+    seed_im: f64,
+    seed_bmag: f64,
+    seed_berr: f64,
+    seed_c2: f64,
+    seed_rrepr: f64,
+}
+
+/// Per-orbit setup cache owned by [`ReferenceOrbitN`]. Every cached value is
+/// a deterministic function of its key, so a hit is bit-identical to the
+/// recomputation it replaces.
+#[derive(Default)]
+pub(crate) struct RenderCache {
+    /// The orbit build key this orbit currently holds; `None` after a fresh
+    /// `build_into` until the next render settles it.
+    orbit_key: Option<OrbitKey>,
+    /// Adaptive-window pre-pass results for `prepass_key`.
+    prepass_key: Option<WindowKey>,
+    prepass_nan: usize,
+    /// Outer `None`: window not computed (adaptive norm was off); inner
+    /// `None`: computed and no stretch window found.
+    prepass_window: Option<Option<(f64, f64)>>,
+    /// Seed decision and error constants for `seed_key`.
+    seed_key: Option<SeedKey>,
+    seed: Option<SeedSetup>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_impl(
     view: &View,
@@ -895,14 +964,26 @@ fn render_impl(
         && !de_on
         && crate::simd::groups_available();
 
+    let orbit_key = OrbitKey { center_re: cre, center_im: cim, max_iter, frac };
     let t_ref = std::time::Instant::now();
-    orbit.build_into(&view.center_re, &view.center_im, max_iter, frac);
+    let orbit_rebuilt = orbit.render_cache.orbit_key != Some(orbit_key);
+    if orbit_rebuilt {
+        orbit.build_into(&view.center_re, &view.center_im, max_iter, frac);
+        orbit.render_cache = RenderCache::default();
+        orbit.render_cache.orbit_key = Some(orbit_key);
+    } else {
+        #[cfg(test)]
+        SETUP_CACHE_HITS[0].fetch_add(1, Ordering::Relaxed);
+    }
     // BLA jump tables are retired from the render path (see REWRITE.md):
     // the verified exact/rebased loop + series seed carries performance
     // without a per-iteration admission scan or jump-drift fallbacks.
     orbit.bla.clear();
-    let reference: &ReferenceOrbitN = orbit;
-    let ref_ms = t_ref.elapsed().as_secs_f64() * 1e3;
+    let ref_ms = if orbit_rebuilt {
+        t_ref.elapsed().as_secs_f64() * 1e3
+    } else {
+        0.0
+    };
 
     // Adaptive escape-range normalization + interior-mass hint: a
     // resolution-independent fixed normalised sample grid (continuous
@@ -910,24 +991,38 @@ fn render_impl(
     // and the settled frame sample the same points) estimates the escaped
     // smooth-count window and the unresolved-pixel fraction. Narrow windows
     // above the numerical-signal floor are stretched across the ramp with a
-    // continuous blend; wide ones keep the absolute mapping. The mapping is
-    // a pure function of the view/extent/palette (no cross-frame cache or
-    // temporal lerp).
+    // continuous blend; wide ones keep the absolute mapping. The result is
+    // a pure function of the orbit and view scale, so it is cached beside
+    // the orbit (static-view frames reuse it bit-for-bit).
     let adaptive_on = ADAPTIVE_NORM.load(Ordering::Relaxed);
     let mut norm_lo = 0.0f64;
     let mut norm_inv = crate::palette::PALETTE_STEP;
     let need_hint = !direct
         && groups
-        && reference.period.is_none()
-        && reference.wild_from > max_iter;
+        && orbit.period.is_none()
+        && orbit.wild_from > max_iter;
     let mut prepass_ran = false;
     let mut nan_samples = 0usize;
     if adaptive_on || need_hint {
         prepass_ran = true;
-        let mut samples = escape_samples(reference, view.scale, max_iter, pool);
-        nan_samples = SAMPLE_NX * SAMPLE_NY - samples.len();
+        let window_key = WindowKey { orbit: orbit_key, scale_bits: view.scale.to_bits() };
+        let hit = orbit.render_cache.prepass_key == Some(window_key);
+        let reuse = hit && !(adaptive_on && orbit.render_cache.prepass_window.is_none());
+        if !reuse {
+            let mut samples = escape_samples(&*orbit, view.scale, max_iter, pool);
+            let nan = SAMPLE_NX * SAMPLE_NY - samples.len();
+            let window = if adaptive_on { escape_window(&mut samples) } else { None };
+            orbit.render_cache.prepass_key = Some(window_key);
+            orbit.render_cache.prepass_nan = nan;
+            orbit.render_cache.prepass_window = if adaptive_on { Some(window) } else { None };
+        } else {
+            #[cfg(test)]
+            SETUP_CACHE_HITS[1].fetch_add(1, Ordering::Relaxed);
+        }
+        nan_samples = orbit.render_cache.prepass_nan;
         if adaptive_on {
-            let (lo, inv) = match escape_window(&mut samples) {
+            let window = orbit.render_cache.prepass_window.flatten();
+            let (lo, inv) = match window {
                 Some((lo, w)) => {
                     let slots = w * crate::palette::PALETTE_STEP;
                     let t = ((ADAPTIVE_RELEASE_SLOTS - slots)
@@ -955,24 +1050,6 @@ fn render_impl(
     // that only boundary-adjacent pixels could be mislabelled, and there the
     // full path returns interior too.
     let preclassify = depth < PRECLASSIFY_MAX_DEPTH && ANALYTIC_INTERIOR.load(Ordering::Relaxed);
-    // The series-approximation seed: how many leading iterations every
-    // pixel starts past (see [`sa_skip`]). Not for direct frames (the
-    // delta recurrence doesn't run) or periodic references (their interior
-    // mass retires through the ring buffer, and the seed composes through
-    // a range the truncated orbit doesn't fully store).
-    let override_skip = SA_OVERRIDE.load(Ordering::Relaxed);
-    let requested_skip = if !direct && override_skip != u32::MAX && reference.period.is_none() {
-        let plain_end = if reference.wild_from <= max_iter {
-            reference.wild_from.saturating_sub(1)
-        } else {
-            max_iter
-        };
-        override_skip.min(plain_end)
-    } else if !direct && SA_SKIP.load(Ordering::Relaxed) && reference.period.is_none() {
-        sa_skip(reference, width, height, step, max_iter)
-    } else {
-        0
-    };
     // TEMP diagnostic: the setup floor (trap 2) — everything before the
     // row loop's render work.
     #[cfg(test)]
@@ -986,14 +1063,68 @@ fn render_impl(
     let max_dcx = step * (half_w + (ref_x_px.abs()));
     let max_dcy = step * (half_h + (ref_y_px.abs()));
     let dmax_l1 = max_dcx + max_dcy;
-    let (skip, seed_re, seed_im, seed_bmag, seed_berr, seed_c2, seed_rrepr) =
-        setup_seed(
-            reference,
-            requested_skip,
-            max_iter,
-            dmax_l1,
-            override_skip == u32::MAX,
-        );
+    // The series-approximation seed: how many leading iterations every
+    // pixel starts past (see [`sa_skip`]). Not for direct frames (the
+    // delta recurrence doesn't run) or periodic references (their interior
+    // mass retires through the ring buffer, and the seed composes through
+    // a range the truncated orbit doesn't fully store). Its decision and
+    // error constants are cached per exact orbit/geometry/flags key.
+    let override_skip = SA_OVERRIDE.load(Ordering::Relaxed);
+    let seed_key = SeedKey {
+        orbit: orbit_key,
+        direct,
+        width,
+        height,
+        step_bits: step.to_bits(),
+        sa_skip: SA_SKIP.load(Ordering::Relaxed),
+        sa_override: override_skip,
+        sa_bmax_override: SA_BMAX_OVERRIDE.load(Ordering::Relaxed),
+        sa_margin_override: SA_MARGIN_OVERRIDE.load(Ordering::Relaxed),
+        sa_lin_tol2_override: SA_LIN_TOL2_OVERRIDE.load(Ordering::Relaxed),
+    };
+    let seed_setup = if orbit.render_cache.seed_key == Some(seed_key) {
+        #[cfg(test)]
+        SETUP_CACHE_HITS[2].fetch_add(1, Ordering::Relaxed);
+        orbit.render_cache.seed.expect("seed cache key without value")
+    } else {
+        let setup = {
+            let reference: &ReferenceOrbitN = orbit;
+            let requested_skip =
+                if !direct && override_skip != u32::MAX && reference.period.is_none() {
+                    let plain_end = if reference.wild_from <= max_iter {
+                        reference.wild_from.saturating_sub(1)
+                    } else {
+                        max_iter
+                    };
+                    override_skip.min(plain_end)
+                } else if !direct && seed_key.sa_skip && reference.period.is_none() {
+                    sa_skip(reference, width, height, step, max_iter)
+                } else {
+                    0
+                };
+            let (skip, seed_re, seed_im, seed_bmag, seed_berr, seed_c2, seed_rrepr) =
+                setup_seed(
+                    reference,
+                    requested_skip,
+                    max_iter,
+                    dmax_l1,
+                    override_skip == u32::MAX,
+                );
+            SeedSetup {
+                skip,
+                seed_re,
+                seed_im,
+                seed_bmag,
+                seed_berr,
+                seed_c2,
+                seed_rrepr,
+            }
+        };
+        orbit.render_cache.seed_key = Some(seed_key);
+        orbit.render_cache.seed = Some(setup);
+        setup
+    };
+    let reference: &ReferenceOrbitN = orbit;
     let frame = FrameCtx {
         reference,
         center_re: &cre,
@@ -1005,20 +1136,28 @@ fn render_impl(
         ref_x_px,
         ref_y_px,
         max_iter,
-        skip,
-        seed_re,
-        seed_im,
-        seed_bmag,
-        seed_berr,
-        seed_c2,
-        seed_rrepr,
+        skip: seed_setup.skip,
+        seed_re: seed_setup.seed_re,
+        seed_im: seed_setup.seed_im,
+        seed_bmag: seed_setup.seed_bmag,
+        seed_berr: seed_setup.seed_berr,
+        seed_c2: seed_setup.seed_c2,
+        seed_rrepr: seed_setup.seed_rrepr,
         retire: if prepass_ran { nan_samples >= 8 } else { true },
     };
     let meta = RenderMeta {
         norm_lo_bits: norm_lo.to_bits(),
         norm_inv_bits: norm_inv.to_bits(),
-        seed_skip: skip,
+        seed_skip: seed_setup.skip,
         palette_gen: crate::palette::palette_gen(),
+    };
+    // Frame-invariant AVX2 constants (palette inverse, retire configuration,
+    // seed vectors, error coefficients) are built once per render; the row
+    // kernel then only builds its row constants per row.
+    let group_consts = if groups {
+        Some(unsafe { crate::simd::group_consts(&frame, &palette) })
+    } else {
+        None
     };
     let blit_regions: [Region; 2];
     let regions: &[Region] = if let Some((prev, dx, dy, prev_meta)) = blit {
@@ -1067,35 +1206,25 @@ fn render_impl(
                     } else {
                         let mut col = c0;
                         if groups {
-                            let mut px = [0u32; 8];
-                            while col + 8 <= c1 {
-                                let pre = if preclassify {
-                                    let mut m = 0u8;
-                                    for j in 0..8usize {
-                                        let xoff = (col + j) as f64 - half_w;
-                                        if in_interior(cx0 + xoff * step, cy0 + dy) {
-                                            m |= 1 << j;
-                                        }
-                                    }
-                                    m
-                                } else {
-                                    0
-                                };
-                                let (outs, _survivors, _iters) = unsafe {
-                                    crate::simd::shade_group(
-                                        &frame,
-                                        col,
-                                        yoff_px,
-                                        pre,
-                                        &palette,
-                                        &mut px,
-                                    )
-                                };
-                                line[col..col + 8].copy_from_slice(&px);
-                                for o in outs {
-                                    counts[o as usize] += 1;
-                                }
-                                col += 8;
+                            let consts = group_consts.as_ref().expect("groups implies consts");
+                            let (end, group_counts) = unsafe {
+                                crate::simd::shade_row_groups(
+                                    &frame,
+                                    consts,
+                                    col,
+                                    c1,
+                                    yoff_px,
+                                    preclassify,
+                                    cx0,
+                                    cy0,
+                                    dy,
+                                    &palette,
+                                    line,
+                                )
+                            };
+                            col = end;
+                            for k in 0..3 {
+                                counts[k] += group_counts[k];
                             }
                         }
                         for (i, px) in line[col..c1].iter_mut().enumerate() {
@@ -1140,6 +1269,22 @@ fn render_impl(
 static EXACT_REDERIVATIONS: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(test)]
+static SETUP_CACHE_HITS: [AtomicUsize; 3] = [
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+];
+
+#[cfg(test)]
+fn setup_cache_hits() -> [usize; 3] {
+    [
+        SETUP_CACHE_HITS[0].swap(0, Ordering::Relaxed),
+        SETUP_CACHE_HITS[1].swap(0, Ordering::Relaxed),
+        SETUP_CACHE_HITS[2].swap(0, Ordering::Relaxed),
+    ]
+}
+
+#[cfg(test)]
 fn exact_rederivations() -> usize {
     EXACT_REDERIVATIONS.swap(0, Ordering::Relaxed)
 }
@@ -1157,9 +1302,12 @@ fn unseeded_retries() -> (usize, usize) {
 }
 
 /// Iterate z <- z^2 + c from zero for one pixel and map the result to a color.
+///
+/// Uses the same dynamic-limb fixed-point loop as the verification net's
+/// re-derivation (`shade_rederive`), which is bit-for-bit equivalent to the
+/// generic [`FxN`] loop and substantially cheaper for the direct path.
 pub(crate) fn shade(cx: &FxN, cy: &FxN, max_iter: u32, palette: &Palette) -> u32 {
-    let frac = cx.frac.max(cy.frac);
-    shade_direct_from(FxN::zero(frac), FxN::zero(frac), *cx, *cy, 0, max_iter, palette)
+    shade_fast(cx, cy, max_iter, palette, false)
 }
 
 /// Compatibility entry point for the legacy probe tests: the re-derivation
@@ -1372,10 +1520,15 @@ fn shade_fixed<const N: usize>(
     palette.interior
 }
 
-/// Fast exact re-derivation entry point: dispatches the dynamic limb count
+/// Fast exact direct-path entry point: dispatches the dynamic limb count
 /// needed by this frame's fixed-point grid. Falls back to the generic FxN
 /// loop in DE mode (derivative orbit) or for absurdly out-of-range centres.
 pub(crate) fn shade_rederive(cx: &FxN, cy: &FxN, max_iter: u32, palette: &Palette) -> u32 {
+    shade_fast(cx, cy, max_iter, palette, true)
+}
+
+#[inline]
+fn shade_fast(cx: &FxN, cy: &FxN, max_iter: u32, palette: &Palette, count_rederive: bool) -> u32 {
     if DISTANCE_ESTIMATE.load(Ordering::Relaxed) {
         let frac = cx.frac.max(cy.frac);
         return shade_direct_from(FxN::zero(frac), FxN::zero(frac), *cx, *cy, 0, max_iter, palette);
@@ -1387,7 +1540,11 @@ pub(crate) fn shade_rederive(cx: &FxN, cy: &FxN, max_iter: u32, palette: &Palett
         return shade_direct_from(FxN::zero(frac), FxN::zero(frac), *cx, *cy, 0, max_iter, palette);
     }
     #[cfg(test)]
-    EXACT_REDERIVATIONS.fetch_add(1, Ordering::Relaxed);
+    if count_rederive {
+        EXACT_REDERIVATIONS.fetch_add(1, Ordering::Relaxed);
+    }
+    #[cfg(not(test))]
+    let _ = count_rederive;
     let frac = cx.frac.max(cy.frac);
     let limbs = rederive_limbs(frac);
     match limbs {
@@ -7219,4 +7376,78 @@ mod tests {
         assert!(near_fraction(&blitted, &full) > 0.999);
     }
 
+    /// The static-view setup cache reuses the reference orbit, adaptive
+    /// window pre-pass and seed setup for an unchanged view/geometry, and
+    /// produces bit-identical output.
+    #[test]
+    fn static_view_reuses_setup_cache() {
+        let _lock = FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_adaptive_norm(true);
+        set_sa_skip(true);
+        use rayon::ThreadPoolBuilder;
+        let pool = ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let (w, h) = (96u32, 64u32);
+        let view = View::new(-0.75, 0.1, 1e-6);
+        let mut orbit = ReferenceOrbitN::new();
+        let mut a = vec![0u32; (w * h) as usize];
+        let mut b = vec![0u32; (w * h) as usize];
+        let _ = setup_cache_hits();
+        let meta_a = render_extents_in(&pool, &mut orbit, &view, view.scale, w, h, &mut a);
+        let first = setup_cache_hits();
+        assert_eq!(first, [0, 0, 0], "first render must miss every cache");
+        let meta_b = render_extents_in(&pool, &mut orbit, &view, view.scale, w, h, &mut b);
+        let second = setup_cache_hits();
+        assert_eq!(a, b, "cached render changed pixels");
+        assert_eq!(meta_a, meta_b, "cached render changed metadata");
+        assert_eq!(second, [1, 1, 1], "static view did not reuse all setup caches");
+        // A changed view invalidates the orbit/window/seed caches and still
+        // matches a fresh render.
+        let other = View::new(-0.7, 0.2, 1e-6);
+        let mut c = vec![0u32; (w * h) as usize];
+        let mut fresh = vec![0u32; (w * h) as usize];
+        render_extents_in(&pool, &mut orbit, &other, other.scale, w, h, &mut c);
+        render(&other, w, h, &mut fresh);
+        assert_eq!(c, fresh, "changed view differs from a fresh render");
+        assert_eq!(setup_cache_hits()[0], 0, "changed view reused the old orbit");
+
+        // Flipping the seed flag invalidates the seed cache (the orbit and
+        // pre-pass caches stay valid) and still matches a fresh render.
+        set_sa_skip(false);
+        let mut d = vec![0u32; (w * h) as usize];
+        let mut fresh_off = vec![0u32; (w * h) as usize];
+        let meta_off = render_extents_in(&pool, &mut orbit, &other, other.scale, w, h, &mut d);
+        render(&other, w, h, &mut fresh_off);
+        let hits = setup_cache_hits();
+        set_sa_skip(true);
+        assert_eq!(d, fresh_off, "seed-flag change differs from a fresh render");
+        assert_eq!(meta_off.seed_skip, 0);
+        assert_eq!(hits[0], 1, "orbit cache should survive a seed-flag change");
+        assert_eq!(hits[2], 0, "seed cache should be invalidated by its flag");
+    }
+
+    /// The fast direct path (`shade` -> dynamic-limb `shade_fixed`) matches
+    /// the generic fixed-point loop at the deepest 19-limb grid.
+    #[test]
+    fn shade_fast_matches_generic_at_deepest_grid() {
+        let _lock = FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_distance_estimate(false);
+        let frac = frac_for_scale(crate::view::MIN_SCALE);
+        assert_eq!(rederive_limbs(frac), 19);
+        let palette = Palette::build(0.0);
+        for &(x, y) in &[(0.25f64, 0.0f64), (0.1, 0.5), (-0.75, 0.1), (0.4, 0.2)] {
+            let cx = FxN::from_f64(x, frac);
+            let cy = FxN::from_f64(y, frac);
+            let fast = shade(&cx, &cy, 64, &palette);
+            let generic = shade_direct_from(
+                FxN::zero(frac),
+                FxN::zero(frac),
+                cx,
+                cy,
+                0,
+                64,
+                &palette,
+            );
+            assert_eq!(fast, generic, "deepest-grid Mismatch at ({x}, {y})");
+        }
+    }
 }

@@ -40,6 +40,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::palette::Palette;
+#[cfg(target_arch = "x86_64")]
 use crate::shade::Outcome;
 // The x86 group loop and its tail helpers; the aarch64 twins live in
 // `simd_neon` and use their own copies of these.
@@ -61,14 +62,8 @@ pub(crate) static LANE_ITERS: AtomicU64 = AtomicU64::new(0);
 /// renders they measure.
 #[cfg(test)]
 static LANE_ITERS_ON: AtomicBool = AtomicBool::new(false);
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 pub(crate) static TRIPS: AtomicU64 = AtomicU64::new(0);
-
-/// Whether counting is on — read by the NEON loop's counter (same flag).
-#[cfg(all(test, target_arch = "aarch64"))]
-pub(crate) fn lane_iters_on() -> bool {
-    LANE_ITERS_ON.load(Ordering::Relaxed)
-}
 
 /// Enable/disable lane-iteration counting (tests / benchmarks).
 #[cfg(test)]
@@ -332,6 +327,124 @@ pub(crate) fn groups_available() -> bool {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+pub(crate) struct GroupConsts {
+    max_iter: u32,
+    skip: u32,
+    step: f64,
+    half_w: f64,
+    ref_x_px: f64,
+    ref_y_px: f64,
+    rerr: f64,
+    force_last: usize,
+    periodic: bool,
+    wrap_at: f64,
+    period_p: Option<usize>,
+    retire_on: bool,
+    retire_tol: f64,
+    palette_inv: f64,
+    bail_r: std::arch::x86_64::__m256d,
+    eps_v: std::arch::x86_64::__m256d,
+    two_eps: std::arch::x86_64::__m256d,
+    c34: std::arch::x86_64::__m256d,
+    c16: std::arch::x86_64::__m256d,
+    c18: std::arch::x86_64::__m256d,
+    rerr_v: std::arch::x86_64::__m256d,
+    zero: std::arch::x86_64::__m256d,
+    one: std::arch::x86_64::__m256d,
+    sign_mask: std::arch::x86_64::__m256d,
+    all_ones: std::arch::x86_64::__m256d,
+    force_last_v: std::arch::x86_64::__m256d,
+    wrap_at_v: std::arch::x86_64::__m256d,
+    cycle_start_v: std::arch::x86_64::__m256d,
+    skip_v: std::arch::x86_64::__m256d,
+    seed_re_v: std::arch::x86_64::__m256d,
+    seed_im_v: std::arch::x86_64::__m256d,
+    seed_cb_v: std::arch::x86_64::__m256d,
+    seed_cs_v: std::arch::x86_64::__m256d,
+    seed_c2_v: std::arch::x86_64::__m256d,
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) struct GroupConsts;
+
+/// Build the frame-invariant SIMD constants once per render. Everything here
+/// depends only on the frame context/palette, not on the group or row.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+pub(crate) unsafe fn group_consts(
+    ctx: &crate::shade::FrameCtx<'_>,
+    palette: &Palette,
+) -> GroupConsts {
+    use std::arch::x86_64::*;
+    const EPS: f64 = f64::EPSILON;
+    let reference = ctx.reference;
+    let force_last = crate::shade::reference_force_last(reference);
+    let periodic = reference.cycle_len > 0;
+    let wrap_at = if periodic {
+        (reference.cycle_start + reference.cycle_len) as f64
+    } else {
+        f64::INFINITY
+    };
+    let period_p = reference.period.map(|p| p as usize);
+    let retire_on = RETIRE_ON.load(Ordering::Relaxed)
+        && ctx.retire
+        && (period_p.is_some() || reference.wild_from > ctx.max_iter);
+    GroupConsts {
+        max_iter: ctx.max_iter,
+        skip: ctx.skip,
+        step: ctx.step,
+        half_w: ctx.half_w,
+        ref_x_px: ctx.ref_x_px,
+        ref_y_px: ctx.ref_y_px,
+        rerr: reference.cycle_err,
+        force_last,
+        periodic,
+        wrap_at,
+        period_p,
+        retire_on,
+        retire_tol: retire_tol2(),
+        palette_inv: palette.inv(),
+        bail_r: _mm256_set1_pd(16.0),
+        eps_v: _mm256_set1_pd(EPS),
+        two_eps: _mm256_set1_pd(2.0 * EPS),
+        c34: _mm256_set1_pd(34.0 * EPS),
+        c16: _mm256_set1_pd(16.0 * EPS),
+        c18: _mm256_set1_pd(18.0 * EPS),
+        rerr_v: _mm256_set1_pd(reference.cycle_err),
+        zero: _mm256_setzero_pd(),
+        one: _mm256_set1_pd(1.0),
+        sign_mask: _mm256_set1_pd(-0.0),
+        all_ones: _mm256_castsi256_pd(_mm256_set1_epi64x(-1)),
+        force_last_v: _mm256_set1_pd(force_last as f64),
+        wrap_at_v: _mm256_set1_pd(wrap_at),
+        cycle_start_v: _mm256_set1_pd(reference.cycle_start as f64),
+        skip_v: _mm256_set1_pd(ctx.skip as f64),
+        seed_re_v: _mm256_set1_pd(ctx.seed_re),
+        seed_im_v: _mm256_set1_pd(ctx.seed_im),
+        seed_cb_v: _mm256_set1_pd(ctx.seed_bmag + ctx.seed_berr),
+        seed_cs_v: _mm256_set1_pd(12.0 * EPS * ctx.seed_bmag + ctx.seed_berr),
+        seed_c2_v: _mm256_set1_pd(ctx.seed_c2),
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) unsafe fn group_consts(
+    _ctx: &crate::shade::FrameCtx<'_>,
+    _palette: &Palette,
+) -> GroupConsts {
+    GroupConsts
+}
+
+/// Per-row SIMD constants (the row phase's δc and its L1 magnitude).
+#[cfg(target_arch = "x86_64")]
+pub(crate) struct RowConsts {
+    off_px: f64,
+    abs_dcy: f64,
+    dcy_v: std::arch::x86_64::__m256d,
+    abs_dcy_v: std::arch::x86_64::__m256d,
+}
+
 /// Eight adjacent pixels through the compacting perturbed delta loop, as
 /// two interleaved 4-lane AVX2+FMA chains. Each chain's delta recurrence
 /// is ~4 chained FMAs deep, so interleaving the two hides one chain's
@@ -347,11 +460,13 @@ pub(crate) fn groups_available() -> bool {
 /// lane-iterations executed (for diagnostics).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
+#[inline]
 #[allow(clippy::too_many_arguments, unused_assignments)]
 pub(crate) unsafe fn shade_group_avx2(
     ctx: &crate::shade::FrameCtx<'_>,
+    consts: &GroupConsts,
+    row: &RowConsts,
     col0: usize,
-    row_off_px: f64,
     pre: u8,
     palette: &Palette,
     out: &mut [u32; 8],
@@ -359,38 +474,33 @@ pub(crate) unsafe fn shade_group_avx2(
     use std::arch::x86_64::*;
     const EPS: f64 = f64::EPSILON;
     let reference = ctx.reference;
-    let max_iter = ctx.max_iter;
-    let step = ctx.step;
-    let half_w = ctx.half_w;
-    let ref_x_px = ctx.ref_x_px;
+    let max_iter = consts.max_iter;
+    let step = consts.step;
+    let half_w = consts.half_w;
+    let ref_x_px = consts.ref_x_px;
     let dcx_of = |j: usize| -> f64 { (((col0 + j) as f64 - half_w) - ref_x_px) * step };
-    let dcy = ctx.dcy(row_off_px);
 
-    let bail_r = _mm256_set1_pd(16.0);
-    let eps_v = _mm256_set1_pd(EPS);
-    let two_eps = _mm256_set1_pd(2.0 * EPS);
-    let c34 = _mm256_set1_pd(34.0 * EPS);
-    let c16 = _mm256_set1_pd(16.0 * EPS);
-    let c18 = _mm256_set1_pd(18.0 * EPS);
-    let rerr = reference.cycle_err;
-    let rerr_v = _mm256_set1_pd(rerr);
-    let zero = _mm256_setzero_pd();
-    let one = _mm256_set1_pd(1.0);
-    let sign_mask = _mm256_set1_pd(-0.0);
-    let all_ones = _mm256_castsi256_pd(_mm256_set1_epi64x(-1));
-    let dcy_v = _mm256_set1_pd(dcy);
-    let abs_dcy = dcy.abs();
-    let abs_dcy_v = _mm256_set1_pd(abs_dcy);
-    let force_last = crate::shade::reference_force_last(reference);
-    let force_last_v = _mm256_set1_pd(force_last as f64);
-    let periodic = reference.cycle_len > 0;
-    let wrap_at = if periodic {
-        (reference.cycle_start + reference.cycle_len) as f64
-    } else {
-        f64::INFINITY
-    };
-    let wrap_at_v = _mm256_set1_pd(wrap_at);
-    let cycle_start_v = _mm256_set1_pd(reference.cycle_start as f64);
+    let dcy_v = row.dcy_v;
+    let abs_dcy = row.abs_dcy;
+    let abs_dcy_v = row.abs_dcy_v;
+    let bail_r = consts.bail_r;
+    let eps_v = consts.eps_v;
+    let two_eps = consts.two_eps;
+    let c34 = consts.c34;
+    let c16 = consts.c16;
+    let c18 = consts.c18;
+    let rerr = consts.rerr;
+    let rerr_v = consts.rerr_v;
+    let zero = consts.zero;
+    let one = consts.one;
+    let sign_mask = consts.sign_mask;
+    let all_ones = consts.all_ones;
+    let force_last = consts.force_last;
+    let force_last_v = consts.force_last_v;
+    let periodic = consts.periodic;
+    let wrap_at = consts.wrap_at;
+    let wrap_at_v = consts.wrap_at_v;
+    let cycle_start_v = consts.cycle_start_v;
     let zre = reference.zre.as_ptr();
     let zim = reference.zim.as_ptr();
 
@@ -400,21 +510,18 @@ pub(crate) unsafe fn shade_group_avx2(
     let mut dzi_b = zero;
     let mut e_a = zero;
     let mut e_b = zero;
-    let mut k_a = _mm256_set1_pd(ctx.skip as f64);
+    let mut k_a = consts.skip_v;
     let mut k_b = k_a;
     // Homogeneous-phase fast path: while every lane shares one reference
     // index, broadcast R from a scalar load instead of gathering per lane.
     // Divergence happens only when a subset of lanes glitches/rebase; once
     // divergent the lanes gather independently until they leave.
     let mut homog = true;
-    let mut k_scalar = ctx.skip;
+    let mut k_scalar = consts.skip;
     let mut dcx_a = _mm256_setr_pd(dcx_of(0), dcx_of(1), dcx_of(2), dcx_of(3));
     let mut dcx_b = _mm256_setr_pd(dcx_of(4), dcx_of(5), dcx_of(6), dcx_of(7));
 
-    let mut orig = [0u32; 8];
-    for (k, o) in orig.iter_mut().enumerate() {
-        *o = k as u32;
-    }
+    let mut orig = [0u32, 1, 2, 3, 4, 5, 6, 7];
     let mut n = 8usize;
     let mut n_a = 4usize;
     let mut n_b = 4usize;
@@ -446,9 +553,9 @@ pub(crate) unsafe fn shade_group_avx2(
     let mut dc_abs_b = _mm256_add_pd(_mm256_andnot_pd(sign_mask, dcx_b), abs_dcy_v);
     let mut dc_term_a = _mm256_mul_pd(c18, dc_abs_a);
     let mut dc_term_b = _mm256_mul_pd(c18, dc_abs_b);
-    if ctx.skip != 0 && n != 0 {
-        let sre_v = _mm256_set1_pd(ctx.seed_re);
-        let sim_v = _mm256_set1_pd(ctx.seed_im);
+    if consts.skip != 0 && n != 0 {
+        let sre_v = consts.seed_re_v;
+        let sim_v = consts.seed_im_v;
         dre_a = _mm256_fmsub_pd(sre_v, dcx_a, _mm256_mul_pd(sim_v, dcy_v));
         dzi_a = _mm256_fmadd_pd(sre_v, dcy_v, _mm256_mul_pd(sim_v, dcx_a));
         dre_b = _mm256_fmsub_pd(sre_v, dcx_b, _mm256_mul_pd(sim_v, dcy_v));
@@ -456,13 +563,11 @@ pub(crate) unsafe fn shade_group_avx2(
         let seed_err = |dcx: std::arch::x86_64::__m256d| -> std::arch::x86_64::__m256d {
             let dc1 = _mm256_add_pd(_mm256_andnot_pd(sign_mask, dcx), abs_dcy_v);
             let dc_err = _mm256_mul_pd(two_eps, dc1);
-            let c_b = _mm256_set1_pd(ctx.seed_bmag + ctx.seed_berr);
-            let c_s = _mm256_set1_pd(12.0 * EPS * ctx.seed_bmag + ctx.seed_berr);
             _mm256_add_pd(
-                _mm256_mul_pd(_mm256_set1_pd(ctx.seed_c2), _mm256_mul_pd(dc1, dc1)),
+                _mm256_mul_pd(consts.seed_c2_v, _mm256_mul_pd(dc1, dc1)),
                 _mm256_add_pd(
-                    _mm256_mul_pd(c_s, dc1),
-                    _mm256_mul_pd(c_b, dc_err),
+                    _mm256_mul_pd(consts.seed_cs_v, dc1),
+                    _mm256_mul_pd(consts.seed_cb_v, dc_err),
                 ),
             )
         };
@@ -472,7 +577,6 @@ pub(crate) unsafe fn shade_group_avx2(
 
     let mut sn = [0.0f64; 8];
     let mut outcomes = [Outcome::Interior; 8];
-    let mut fallback = [false; 8];
     let mut ret_valid = [false; 8];
     let mut ret_rr = [0.0f64; 8];
     let mut ret_ri = [0.0f64; 8];
@@ -480,16 +584,14 @@ pub(crate) unsafe fn shade_group_avx2(
     let mut ret_di = [0.0f64; 8];
     let mut ret_last_gap = [f64::MAX; 8];
 
-    let retire_tol = retire_tol2();
-    let period_p = reference.period.map(|p| p as usize);
-    let retire_on = RETIRE_ON.load(Ordering::Relaxed)
-        && ctx.retire
-        && (period_p.is_some() || reference.wild_from > max_iter);
+    let retire_tol = consts.retire_tol;
+    let period_p = consts.period_p;
+    let retire_on = consts.retire_on;
 
     let mut lane_iters = 0u32;
     #[cfg(test)]
     let mut loop_trips = 0u32;
-    let mut iter = ctx.skip;
+    let mut iter = consts.skip;
     while iter < max_iter && n > 0 {
         #[cfg(test)]
         {
@@ -589,7 +691,7 @@ pub(crate) unsafe fn shade_group_avx2(
             _mm256_storeu_pd(zabsv[n_a..].as_mut_ptr(), zabs_b);
             _mm256_storeu_pd(ezv.as_mut_ptr(), ez_a);
             _mm256_storeu_pd(ezv[n_a..].as_mut_ptr(), ez_b);
-            let inv = palette.inv();
+            let inv = consts.palette_inv;
             let mut bits = certain_a | (certain_b << n_a);
             while bits != 0 {
                 let k = bits.trailing_zeros() as usize;
@@ -601,7 +703,6 @@ pub(crate) unsafe fn shade_group_avx2(
                     sn[o] = smooth_count(iter, mv[k]);
                     outcomes[o] = Outcome::Escaped;
                 } else {
-                    fallback[o] = true;
                     outcomes[o] = Outcome::FellBack;
                 }
                 bits &= bits - 1;
@@ -612,7 +713,6 @@ pub(crate) unsafe fn shade_group_avx2(
             while bits != 0 {
                 let k = bits.trailing_zeros() as usize;
                 let o = orig[k] as usize;
-                fallback[o] = true;
                 outcomes[o] = Outcome::FellBack;
                 bits &= bits - 1;
             }
@@ -987,12 +1087,11 @@ pub(crate) unsafe fn shade_group_avx2(
         SURVIVORS.fetch_add(survivors.count_ones() as u64, Ordering::Relaxed);
     }
     for lane in 0..8 {
-        if fallback[lane] {
+        if matches!(outcomes[lane], Outcome::FellBack) {
             let xoff = (col0 + lane) as f64 - half_w;
             // Marginal lanes resolve without the exact path when they can:
             // on a seeded frame an unseeded walk is tried first.
-            out[lane] = crate::shade::resolve_marginal(ctx, xoff, row_off_px, palette);
-            outcomes[lane] = Outcome::FellBack;
+            out[lane] = crate::shade::resolve_marginal(ctx, xoff, row.off_px, palette);
         } else if matches!(outcomes[lane], Outcome::Escaped) {
             out[lane] = palette.color(sn[lane]);
         } else {
@@ -1002,31 +1101,104 @@ pub(crate) unsafe fn shade_group_avx2(
     (outcomes, survivors, lane_iters)
 }
 
-/// Dispatch to this CPU's compacting group loop: the AVX2 loop on x86_64,
-/// the NEON loop on aarch64. Same contract as both; the caller gates on
-/// [`groups_available`], so neither arm is ever reached without its ISA.
+/// Render all complete 8-pixel groups on one row, returning the first
+/// unhandled column and the outcome counts. The AVX2 kernel builds the
+/// frame-invariant constants once per render ([`group_consts`]) and the row
+/// constants once here, instead of per group.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
-#[inline]
-pub(crate) unsafe fn shade_group(
+pub(crate) unsafe fn shade_row_groups(
     ctx: &crate::shade::FrameCtx<'_>,
+    consts: &GroupConsts,
     col0: usize,
+    col1: usize,
     row_off_px: f64,
-    pre: u8,
+    preclassify: bool,
+    cx0: f64,
+    cy0: f64,
+    preclass_dy: f64,
     palette: &Palette,
-    out: &mut [u32; 8],
-) -> ([Outcome; 8], u8, u32) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        shade_group_avx2(ctx, col0, row_off_px, pre, palette, out)
+    line: &mut [u32],
+) -> (usize, [usize; 3]) {
+    use std::arch::x86_64::*;
+    let dcy = (row_off_px - consts.ref_y_px) * consts.step;
+    let abs_dcy = dcy.abs();
+    let row = RowConsts {
+        off_px: row_off_px,
+        abs_dcy,
+        dcy_v: _mm256_set1_pd(dcy),
+        abs_dcy_v: _mm256_set1_pd(abs_dcy),
+    };
+    let mut counts = [0usize; 3];
+    let mut col = col0;
+    let mut px = [0u32; 8];
+    while col + 8 <= col1 {
+        let pre = if preclassify {
+            let mut m = 0u8;
+            for j in 0..8usize {
+                let xoff = (col + j) as f64 - consts.half_w;
+                if crate::shade::in_interior(cx0 + xoff * consts.step, cy0 + preclass_dy) {
+                    m |= 1 << j;
+                }
+            }
+            m
+        } else {
+            0
+        };
+        let (outs, _survivors, _iters) =
+            shade_group_avx2(ctx, consts, &row, col, pre, palette, &mut px);
+        line[col..col + 8].copy_from_slice(&px);
+        for o in outs {
+            counts[o as usize] += 1;
+        }
+        col += 8;
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        crate::shade::shade_group_scalar(ctx, col0, row_off_px, pre, palette, out)
+    (col, counts)
+}
+
+/// Scalar fallback with the same row-group contract (non-AVX2 targets never
+/// reach it in normal operation because `groups_available()` is false).
+#[cfg(not(target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn shade_row_groups(
+    ctx: &crate::shade::FrameCtx<'_>,
+    _consts: &GroupConsts,
+    col0: usize,
+    col1: usize,
+    row_off_px: f64,
+    preclassify: bool,
+    cx0: f64,
+    cy0: f64,
+    preclass_dy: f64,
+    palette: &Palette,
+    line: &mut [u32],
+) -> (usize, [usize; 3]) {
+    let mut counts = [0usize; 3];
+    let mut col = col0;
+    let mut px = [0u32; 8];
+    while col + 8 <= col1 {
+        let pre = if preclassify {
+            let mut m = 0u8;
+            for j in 0..8usize {
+                let xoff = (col + j) as f64 - ctx.half_w;
+                if crate::shade::in_interior(cx0 + xoff * ctx.step, cy0 + preclass_dy) {
+                    m |= 1 << j;
+                }
+            }
+            m
+        } else {
+            0
+        };
+        let (outs, _survivors, _iters) =
+            crate::shade::shade_group_scalar(ctx, col, row_off_px, pre, palette, &mut px);
+        line[col..col + 8].copy_from_slice(&px);
+        for o in outs {
+            counts[o as usize] += 1;
+        }
+        col += 8;
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        crate::shade::shade_group_scalar(ctx, col0, row_off_px, pre, palette, out)
-    }
+    (col, counts)
 }
 
 #[cfg(test)]

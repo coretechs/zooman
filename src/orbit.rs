@@ -363,6 +363,10 @@ pub struct ReferenceOrbitN {
     /// between the stored repeated cycle point and the true orbit's next
     /// point when the cut was made (0 for non-truncated orbits).
     pub cycle_err: f64,
+    /// Per-orbit render setup cache (orbit identity, adaptive window, seed):
+    /// lets repeated renders of the same view skip rebuilding the reference
+    /// orbit and re-running the pre-passes. Cleared by every `build_into`.
+    pub(crate) render_cache: crate::shade::RenderCache,
 }
 
 impl ReferenceOrbitN {
@@ -398,6 +402,7 @@ impl ReferenceOrbitN {
         max_iter: u32,
         frac: u32,
     ) {
+        self.render_cache = Default::default();
         let steps = max_iter as usize + 1;
         if self.zre.len() < steps {
             self.zre.resize(steps, 0.0);
