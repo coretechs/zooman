@@ -20,6 +20,7 @@ use std::arch::aarch64::*;
 use std::array::from_fn;
 use std::ops::Range;
 
+use crate::orbit::PERIOD_TOL2;
 use crate::palette::Palette;
 use crate::shade::{reference_force_last, resolve_marginal, trusted_escape_color, FrameCtx, Outcome};
 
@@ -48,19 +49,51 @@ struct Lanes {
     k: [usize; LANES],
     /// The loop tick the pixel started on.
     born: [u32; LANES],
-    /// The pixel's column; `None` for a lane with nothing left to do.
+    /// The pixel's column; `None` for a parked lane with nothing left to do.
     col: [Option<usize>; LANES],
+    /// Explicit lane-active mask: true iff `col` is `Some`. Parked lanes
+    /// are masked out of safety, glitch, rebase, force-last and retirement
+    /// decisions, so they cannot stop the loop or affect live lanes.
+    active: [bool; LANES],
+    /// Retirement history, one entry per original lane (AVX2-compatible):
+    /// the previous safe sample's reference point, delta, and expanded gap.
+    ret_valid: [bool; LANES],
+    ret_rr: [f64; LANES],
+    ret_ri: [f64; LANES],
+    ret_dr: [f64; LANES],
+    ret_di: [f64; LANES],
+    ret_last_gap: [f64; LANES],
+    /// Steps until this lane's next retirement sample. Absolute iteration is
+    /// `skip + (tick - born)`, so this counts down from a per-row initial
+    /// phase; it is reset on fill/refill, not on rebase.
+    sample_cd: [u32; LANES],
 }
 
 impl Lanes {
     /// Start `col` in `lane`, or idle the lane when the row has run out.
-    fn fill(&mut self, lane: usize, col: Option<usize>, ctx: &FrameCtx<'_>, dcy: f64, tick: u32) {
+    fn fill(
+        &mut self,
+        lane: usize,
+        col: Option<usize>,
+        ctx: &FrameCtx<'_>,
+        dcy: f64,
+        tick: u32,
+        sample_cd_init: u32,
+    ) {
         self.col[lane] = col;
         self.born[lane] = tick;
+        self.ret_valid[lane] = false;
+        self.ret_rr[lane] = 0.0;
+        self.ret_ri[lane] = 0.0;
+        self.ret_dr[lane] = 0.0;
+        self.ret_di[lane] = 0.0;
+        self.ret_last_gap[lane] = f64::MAX;
+        self.sample_cd[lane] = sample_cd_init;
         let Some(col) = col else {
             self.park(lane);
             return;
         };
+        self.active[lane] = true;
         let dcx = ctx.dcx(col as f64 - ctx.half_w);
         let (dre, dzi, err) = ctx.seed_at(dcx, dcy);
         self.dre[lane] = dre;
@@ -71,18 +104,26 @@ impl Lanes {
         // Seeds are only taken on non-periodic references, below the trust
         // limit, so the seeded index never needs the cycle wrap.
         self.k[lane] = ctx.skip as usize;
+        debug_assert!(self.k[lane] < ctx.reference.zre.len());
     }
 
-    /// Put an idle lane back at the start of the reference. It keeps stepping
-    /// with the others and its results are ignored, but an escape would stop
-    /// the loop, so it is parked again whenever that happens.
+    /// Make an idle lane explicitly inert: zero state, reference index 0,
+    /// no retirement history, and the active mask cleared.
     fn park(&mut self, lane: usize) {
+        self.active[lane] = false;
         self.dre[lane] = 0.0;
         self.dzi[lane] = 0.0;
         self.err[lane] = 0.0;
         self.dcx[lane] = 0.0;
         self.dc1[lane] = 0.0;
         self.k[lane] = 0;
+        self.ret_valid[lane] = false;
+        self.ret_rr[lane] = 0.0;
+        self.ret_ri[lane] = 0.0;
+        self.ret_dr[lane] = 0.0;
+        self.ret_di[lane] = 0.0;
+        self.ret_last_gap[lane] = f64::MAX;
+        self.sample_cd[lane] = 0;
     }
 }
 
@@ -121,6 +162,40 @@ unsafe fn shade_row_neon(
     let wrap_at = if reference.cycle_len > 0 { cycle_start + reference.cycle_len } else { usize::MAX };
     let dcy = ctx.dcy(row_off_px);
     let budget = ctx.max_iter.saturating_sub(ctx.skip);
+    // Retirement setup mirrors the AVX2 group constants: per-lane cycle
+    // retirement is enabled for periodic references and non-periodic
+    // non-wild references unless the measured interior probe or a test hook
+    // disables it. Periodic references use the reference-period tolerance
+    // and min_iter = 2p; non-periodic ones use the stride-6 tolerance
+    // (override-aware RETIRE_TOL2 default 1e-16).
+    let period_p = reference.period.map(|p| p as usize);
+    let retire_on = crate::simd::retire_enabled()
+        && ctx.retire
+        && (period_p.is_some() || reference.wild_from > ctx.max_iter);
+    let retire_tol = match period_p {
+        Some(_) => PERIOD_TOL2,
+        None => crate::simd::retire_tol2(),
+    };
+    let retire_min_iter = match period_p {
+        Some(p) => p.saturating_mul(2).min(u32::MAX as usize) as u32,
+        None => 0,
+    };
+    let sample_period = if retire_on {
+        match period_p {
+            Some(p) if p > 0 => Some(p),
+            Some(_) => None,
+            None => Some(6usize),
+        }
+    } else {
+        None
+    };
+    let sample_cd_init = match sample_period {
+        Some(period) => {
+            let rem = (ctx.skip as usize) % period;
+            if rem == 0 { 0 } else { (period - rem) as u32 }
+        }
+        None => 0,
+    };
 
     let bail = vdupq_n_f64(16.0);
     let two = vdupq_n_f64(2.0);
@@ -131,6 +206,7 @@ unsafe fn shade_row_neon(
     let rerr2 = vdupq_n_f64(2.0 * reference.cycle_err);
     let dcy_v = vdupq_n_f64(dcy);
     let zero = vdupq_n_f64(0.0);
+    let all_ones = vdupq_n_u64(u64::MAX);
     let any = |m: uint64x2_t| vmaxvq_u32(vreinterpretq_u32_u64(m)) != 0;
 
     let mut counts = [0usize; 3];
@@ -157,33 +233,59 @@ unsafe fn shade_row_neon(
         k: [0; LANES],
         born: [0; LANES],
         col: [None; LANES],
+        active: [false; LANES],
+        ret_valid: [false; LANES],
+        ret_rr: [0.0; LANES],
+        ret_ri: [0.0; LANES],
+        ret_dr: [0.0; LANES],
+        ret_di: [0.0; LANES],
+        ret_last_gap: [f64::MAX; LANES],
+        sample_cd: [0; LANES],
     };
     // Steps taken since the row began; a lane is on step `skip + tick - born`.
     let mut tick = 0u32;
     for lane in 0..LANES {
         let col = next_col(line, &mut counts);
-        lanes.fill(lane, col, ctx, dcy, tick);
+        lanes.fill(lane, col, ctx, dcy, tick, sample_cd_init);
     }
     #[cfg(test)]
     let mut lane_iters = 0u64;
+    let store = |a: &mut [f64; LANES], v: &[float64x2_t; VECS]| {
+        for (a, &v) in a.chunks_exact_mut(2).zip(v) {
+            vst1q_f64(a.as_mut_ptr(), v);
+        }
+    };
 
     loop {
         // Run until a lane needs attention: one leaves the safe zone, or the
         // oldest pixel uses up its budget.
-        let live = (0..LANES).filter(|&l| lanes.col[l].is_some());
-        let Some(stop) = live.map(|l| lanes.born[l] + budget).min() else {
+        let Some(stop) = (0..LANES)
+            .filter(|&l| lanes.active[l])
+            .map(|l| lanes.born[l] + budget)
+            .min()
+        else {
             break;
         };
         #[cfg(test)]
         let from = tick;
 
+        let active_lanes = lanes.active;
+        let active: [uint64x2_t; VECS] = from_fn(|i| {
+            let bits = [
+                if active_lanes[2 * i] { u64::MAX } else { 0 },
+                if active_lanes[2 * i + 1] { u64::MAX } else { 0 },
+            ];
+            vld1q_u64(bits.as_ptr())
+        });
         let load = |a: &[f64; LANES]| -> [float64x2_t; VECS] { from_fn(|i| vld1q_f64(a[2 * i..2 * i + 2].as_ptr())) };
         let (mut dre, mut dzi, mut err) = (load(&lanes.dre), load(&lanes.dzi), load(&lanes.err));
         let (dcx, dc1) = (load(&lanes.dcx), load(&lanes.dc1));
         let mut k = lanes.k;
+        let mut sample_cd = lanes.sample_cd;
         let (mut m, mut zabs, mut ez) = ([zero; VECS], [zero; VECS], [zero; VECS]);
         let mut safe = [vdupq_n_u64(0); VECS];
         let mut stopped = false;
+        let mut retired_bits = 0u32;
 
         while tick < stop {
             let (mut rr, mut ri, mut zr, mut zi) = ([zero; VECS], [zero; VECS], [zero; VECS], [zero; VECS]);
@@ -192,6 +294,7 @@ unsafe fn shade_row_neon(
             let mut any_glitch = vdupq_n_u64(0);
             for i in 0..VECS {
                 let (a, b) = (k[2 * i], k[2 * i + 1]);
+                debug_assert!(a < zre.len() && b < zre.len(), "lane reference index out of bounds");
                 rr[i] = vld1q_lane_f64::<1>(&zre[b], vld1q_dup_f64(&zre[a]));
                 ri[i] = vld1q_lane_f64::<1>(&zim[b], vld1q_dup_f64(&zim[a]));
                 zr[i] = vaddq_f64(rr[i], dre[i]);
@@ -205,11 +308,13 @@ unsafe fn shade_row_neon(
                 ez[i] = vaddq_f64(vaddq_f64(err[i], rounding), rerr);
                 // Provably still inside the bail disk. False for a NaN.
                 let lo = vsubq_f64(bail, ez[i]);
-                safe[i] = vandq_u64(vcleq_f64(m[i], vmulq_f64(lo, lo)), vcltq_f64(ez[i], bail));
+                let inside = vandq_u64(vcleq_f64(m[i], vmulq_f64(lo, lo)), vcltq_f64(ez[i], bail));
+                // Parked lanes are inert: always safe, never glitch/rebase.
+                safe[i] = vorrq_u64(vandq_u64(inside, active[i]), veorq_u64(active[i], all_ones));
                 all_safe = vandq_u64(all_safe, safe[i]);
                 // |z| < |d|: the delta is no longer small, so rebase.
                 let d2 = vfmaq_f64(vmulq_f64(dre[i], dre[i]), dzi[i], dzi[i]);
-                glitch[i] = vcltq_f64(m[i], d2);
+                glitch[i] = vandq_u64(vcltq_f64(m[i], d2), active[i]);
                 any_glitch = vorrq_u64(any_glitch, glitch[i]);
             }
             if vminvq_u32(vreinterpretq_u32_u64(all_safe)) == 0 {
@@ -217,12 +322,92 @@ unsafe fn shade_row_neon(
                 break;
             }
 
+            // Interior detection: stride-6 gap retirement for non-periodic
+            // references, or the reference-period lock for periodic ones.
+            // Same rule and history update as the AVX2 group loop; sampling
+            // is driven by per-lane countdowns so no modulo runs in the loop.
+            retired_bits = 0;
+            if retire_on && sample_period.is_some() {
+                let mut any_due = false;
+                for lane in 0..LANES {
+                    if active_lanes[lane] && sample_cd[lane] == 0 {
+                        any_due = true;
+                        break;
+                    }
+                }
+                if any_due {
+                    let (mut rrs, mut ris, mut drs, mut dis, mut ezs) =
+                        ([0.0; LANES], [0.0; LANES], [0.0; LANES], [0.0; LANES], [0.0; LANES]);
+                    store(&mut rrs, &rr);
+                    store(&mut ris, &ri);
+                    store(&mut drs, &dre);
+                    store(&mut dis, &dzi);
+                    store(&mut ezs, &ez);
+                    let mut safe_s = [0u64; LANES];
+                    for i in 0..VECS {
+                        let bits: [u64; 2] =
+                            [vgetq_lane_u64::<0>(safe[i]), vgetq_lane_u64::<1>(safe[i])];
+                        safe_s[2 * i] = bits[0];
+                        safe_s[2 * i + 1] = bits[1];
+                    }
+                    for lane in 0..LANES {
+                        if !active_lanes[lane] || sample_cd[lane] != 0 || safe_s[lane] == 0 {
+                            continue;
+                        }
+                        let (rr_v, ri_v) = (rrs[lane], ris[lane]);
+                        let (dr_v, di_v) = (drs[lane], dis[lane]);
+                        // A lane that would rebase this step must not be
+                        // retired from a stale previous sample.
+                        let zr_v = rr_v + dr_v;
+                        let zi_v = ri_v + di_v;
+                        if zr_v * zr_v + zi_v * zi_v < dr_v * dr_v + di_v * di_v {
+                            lanes.ret_valid[lane] = false;
+                            lanes.ret_last_gap[lane] = f64::MAX;
+                            continue;
+                        }
+                        let dr = (rr_v - lanes.ret_rr[lane]) + (dr_v - lanes.ret_dr[lane]);
+                        let di = (ri_v - lanes.ret_ri[lane]) + (di_v - lanes.ret_di[lane]);
+                        let gap2 = dr * dr + di * di;
+                        let iter = ctx.skip + (tick - lanes.born[lane]);
+                        if lanes.ret_valid[lane] && iter >= retire_min_iter {
+                            let prev = lanes.ret_last_gap[lane];
+                            if gap2 < retire_tol
+                                && prev < f64::MAX
+                                && gap2 < prev
+                                && gap2 < prev * 0.5
+                                && ezs[lane] <= 1e-9
+                            {
+                                retired_bits |= 1 << lane;
+                            }
+                            lanes.ret_last_gap[lane] = gap2;
+                        } else if lanes.ret_valid[lane] && iter < retire_min_iter {
+                            lanes.ret_last_gap[lane] = gap2;
+                        }
+                        lanes.ret_rr[lane] = rr_v;
+                        lanes.ret_ri[lane] = ri_v;
+                        lanes.ret_dr[lane] = dr_v;
+                        lanes.ret_di[lane] = di_v;
+                        lanes.ret_valid[lane] = true;
+                    }
+                }
+            }
+
             // Rebase onto the start of the reference, for a glitch or because
             // the reference is about to leave the bail disk. R_0 is zero.
-            if any(any_glitch) || k.iter().fold(0, |max, &k| max.max(k)) >= force_last {
+            let at_force_last = force_last != usize::MAX
+                && (0..LANES).any(|lane| active_lanes[lane] && k[lane] >= force_last);
+            if any(any_glitch) || at_force_last {
                 for i in 0..VECS {
-                    let ended: [u64; 2] = from_fn(|j| if k[2 * i + j] >= force_last { u64::MAX } else { 0 });
-                    let rebase = vorrq_u64(glitch[i], vld1q_u64(ended.as_ptr()));
+                    let ended: [u64; 2] = from_fn(|j| {
+                        let lane = 2 * i + j;
+                        if active_lanes[lane] && force_last != usize::MAX && k[lane] >= force_last {
+                            u64::MAX
+                        } else {
+                            0
+                        }
+                    });
+                    let rebase =
+                        vandq_u64(vorrq_u64(glitch[i], vld1q_u64(ended.as_ptr())), active[i]);
                     dre[i] = vbslq_f64(rebase, zr[i], dre[i]);
                     dzi[i] = vbslq_f64(rebase, zi[i], dzi[i]);
                     err[i] = vbslq_f64(rebase, ez[i], err[i]);
@@ -230,9 +415,13 @@ unsafe fn shade_row_neon(
                     ri[i] = vbslq_f64(rebase, zero, ri[i]);
                     if vgetq_lane_u64::<0>(rebase) != 0 {
                         k[2 * i] = 0;
+                        lanes.ret_valid[2 * i] = false;
+                        lanes.ret_last_gap[2 * i] = f64::MAX;
                     }
                     if vgetq_lane_u64::<1>(rebase) != 0 {
                         k[2 * i + 1] = 0;
+                        lanes.ret_valid[2 * i + 1] = false;
+                        lanes.ret_last_gap[2 * i + 1] = f64::MAX;
                     }
                 }
             }
@@ -246,7 +435,9 @@ unsafe fn shade_row_neon(
                 let ndzi = vfmaq_f64(vfmaq_f64(dcy_v, ar, di), ai, dr);
                 // The scalar path's error propagation: |f(d+e) − f(d)| ≤
                 // 2|z|e + e², plus the step's rounding and the reference's
-                // own error (charged on a rebase too, where it is zero).
+                // own error. Unlike scalar/AVX2, this loop charges rerr2*d1
+                // on a rebase too; conservative, left for the separate
+                // golden-gated P2.4 rerr-masking change.
                 let r1 = vaddq_f64(vabsq_f64(rr[i]), vabsq_f64(ri[i]));
                 let d1 = vaddq_f64(vabsq_f64(dr), vabsq_f64(di));
                 let nd1 = vaddq_f64(vabsq_f64(ndre), vabsq_f64(ndzi));
@@ -255,23 +446,41 @@ unsafe fn shade_row_neon(
                 let mut inject = vfmaq_f64(vmulq_f64(eps2, dc1[i]), eps16, size);
                 inject = vfmaq_f64(vfmaq_f64(inject, eps2, r1d1), rerr2, d1);
                 let growth = vfmaq_f64(err[i], two, vaddq_f64(zabs[i], ez[i]));
-                err[i] = vfmaq_f64(inject, err[i], growth);
-                dre[i] = ndre;
-                dzi[i] = ndzi;
+                let nerr = vfmaq_f64(inject, err[i], growth);
+                // Keep parked lanes at their inert zero state.
+                dre[i] = vbslq_f64(active[i], ndre, zero);
+                dzi[i] = vbslq_f64(active[i], ndzi, zero);
+                err[i] = vbslq_f64(active[i], nerr, zero);
             }
-            k = k.map(|k| if k + 1 == wrap_at { cycle_start } else { k + 1 });
+            for lane in 0..LANES {
+                if active_lanes[lane] {
+                    let kk = k[lane];
+                    k[lane] = if kk + 1 == wrap_at { cycle_start } else { kk + 1 };
+                }
+            }
+            if let Some(period) = sample_period {
+                let after_sample = (period - 1) as u32;
+                for lane in 0..LANES {
+                    if active_lanes[lane] {
+                        sample_cd[lane] = if sample_cd[lane] == 0 {
+                            after_sample
+                        } else {
+                            sample_cd[lane] - 1
+                        };
+                    }
+                }
+            }
             tick += 1;
+            if retired_bits != 0 {
+                break;
+            }
         }
 
-        let store = |a: &mut [f64; LANES], v: &[float64x2_t; VECS]| {
-            for (a, &v) in a.chunks_exact_mut(2).zip(v) {
-                vst1q_f64(a.as_mut_ptr(), v);
-            }
-        };
         store(&mut lanes.dre, &dre);
         store(&mut lanes.dzi, &dzi);
         store(&mut lanes.err, &err);
         lanes.k = k;
+        lanes.sample_cd = sample_cd;
         #[cfg(test)]
         {
             lane_iters += lanes.col.iter().flatten().count() as u64 * (tick - from) as u64;
@@ -303,16 +512,18 @@ unsafe fn shade_row_neon(
                     color.unwrap_or_else(|| resolve_marginal(ctx, col as f64 - ctx.half_w, row_off_px, palette));
                 counts[outcome as usize] += 1;
                 let col = next_col(line, &mut counts);
-                lanes.fill(lane, col, ctx, dcy, tick);
+                lanes.fill(lane, col, ctx, dcy, tick, sample_cd_init);
             }
         } else {
             for lane in 0..LANES {
                 let Some(col) = lanes.col[lane] else { continue };
-                if tick - lanes.born[lane] >= budget {
+                let retired = retired_bits & (1 << lane) != 0;
+                let exhausted = tick - lanes.born[lane] >= budget;
+                if retired || exhausted {
                     line[col] = palette.interior;
                     counts[Outcome::Interior as usize] += 1;
                     let col = next_col(line, &mut counts);
-                    lanes.fill(lane, col, ctx, dcy, tick);
+                    lanes.fill(lane, col, ctx, dcy, tick, sample_cd_init);
                 }
             }
         }
@@ -389,6 +600,108 @@ mod tests {
             }
         }
         assert!(seeded >= 3, "only {seeded} frames started from a series seed");
+        shade::set_adaptive_norm(true);
+    }
+
+    /// Non-periodic stride-6 retirement must engage on the NEON loop (fewer
+    /// lane-iterations) without changing pixels relative to retirement off
+    /// or the scalar rigorous walk. The boundary view has a non-periodic,
+    /// non-wild reference; analytic preclassification is turned off so its
+    /// cardioid interior pixels go through the loop.
+    #[test]
+    fn neon_retirement_matches_unretired_nonperiodic() {
+        let _lock = FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let view = View::new(0.3221, 0.0493, BASE_SCALE);
+        let (w, h) = (96u32, 64u32);
+        let n = (w * h) as usize;
+        let (mut on, mut off, mut scalar) = (vec![0u32; n], vec![0u32; n], vec![0u32; n]);
+        shade::set_simd_groups(true);
+        shade::set_analytic_interior(false);
+        crate::simd::set_retire(false);
+        let _ = lane_iters();
+        set_lane_iters(true);
+        shade::render(&view, w, h, &mut off);
+        let off_iters = lane_iters();
+        set_lane_iters(true);
+        crate::simd::set_retire(true);
+        shade::render(&view, w, h, &mut on);
+        let on_iters = lane_iters();
+        crate::simd::set_retire(true);
+        shade::set_simd_groups(false);
+        shade::render(&view, w, h, &mut scalar);
+        shade::set_simd_groups(true);
+        shade::set_analytic_interior(true);
+        assert!(off_iters > 0, "NEON loop never ran with retirement off");
+        assert!(
+            on_iters < off_iters,
+            "retirement did not reduce lane-iterations: on {on_iters}, off {off_iters}"
+        );
+        assert_eq!(differing(&on, &off), 0, "retirement changed NEON pixels");
+        assert_eq!(differing(&on, &scalar), 0, "NEON retirement vs scalar");
+    }
+
+    /// Periodic reference-period lock (PERIOD_TOL2, min_iter = 2p, sample
+    /// every p via the per-lane counter) must engage and preserve pixels.
+    #[test]
+    fn neon_periodic_lock_matches_unretired_interior() {
+        let _lock = FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let view = View::new(-1.0, 0.0, 1e-6);
+        let (w, h) = (32u32, 12u32);
+        let n = (w * h) as usize;
+        let (mut on, mut off, mut scalar) = (vec![0u32; n], vec![0u32; n], vec![0u32; n]);
+        shade::set_simd_groups(true);
+        crate::simd::set_retire(false);
+        let _ = lane_iters();
+        set_lane_iters(true);
+        shade::render(&view, w, h, &mut off);
+        let off_iters = lane_iters();
+        set_lane_iters(true);
+        crate::simd::set_retire(true);
+        shade::render(&view, w, h, &mut on);
+        let on_iters = lane_iters();
+        crate::simd::set_retire(true);
+        shade::set_simd_groups(false);
+        shade::render(&view, w, h, &mut scalar);
+        shade::set_simd_groups(true);
+        assert!(off_iters > 0, "NEON loop never ran with retirement off");
+        assert!(
+            on_iters < off_iters,
+            "periodic lock did not reduce lane-iterations: on {on_iters}, off {off_iters}"
+        );
+        assert_eq!(differing(&on, &off), 0, "periodic lock changed NEON pixels");
+        assert_eq!(differing(&on, &scalar), 0, "NEON periodic lock vs scalar");
+    }
+
+    /// Short/odd rows leave lanes parked once the row runs out. Parked lanes
+    /// must stay inert (masked out of safety/glitch/rebase/force-last, k
+    /// fixed at 0) while live lanes keep matching the scalar render.
+    #[test]
+    fn neon_parked_lanes_are_inert_on_short_rows() {
+        let _lock = FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shade::set_adaptive_norm(false);
+        let views = [
+            ("boundary", View::new(0.3221, 0.0493, BASE_SCALE)),
+            ("deep period-2 interior", View::new(-1.0, 0.0, 1e-6)),
+        ];
+        for (label, view) in views {
+            for (w, h) in [(17u32, 2u32), (9, 3), (3, 2)] {
+                let n = (w * h) as usize;
+                let (mut neon, mut scalar) = (vec![0u32; n], vec![0u32; n]);
+                shade::set_simd_groups(true);
+                let _ = lane_iters();
+                set_lane_iters(true);
+                shade::render(&view, w, h, &mut neon);
+                let iters = lane_iters();
+                shade::set_simd_groups(false);
+                shade::render(&view, w, h, &mut scalar);
+                shade::set_simd_groups(true);
+                assert!(
+                    iters > 0 || w < 9,
+                    "{label} {w}x{h}: NEON loop never ran on a row with parked lanes"
+                );
+                assert_eq!(differing(&neon, &scalar), 0, "{label} {w}x{h}: NEON vs scalar");
+            }
+        }
         shade::set_adaptive_norm(true);
     }
 }
