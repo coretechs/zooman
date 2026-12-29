@@ -449,8 +449,8 @@ impl ReferenceOrbitN {
             if n == max_iter as usize {
                 break; // R_max_iter is never read by the pixel loop
             }
-            let x2 = zx.mul_into(&zx, &mut scratch);
-            let y2 = zy.mul_into(&zy, &mut scratch);
+            let x2 = zx.sqr_into(&mut scratch);
+            let y2 = zy.sqr_into(&mut scratch);
             if x2.to_f64() + y2.to_f64() > MAX_R2 {
                 // Past the trust limit: indices from here are never read
                 // (pixels cross over at `wild_from`), and squaring an
@@ -1219,6 +1219,66 @@ mod tests {
                 t.levels().iter().map(|l| l.len()).sum::<usize>(),
             );
             assert!(sink.is_finite());
+        }
+    }
+
+    /// The orbit build's squaring fast path must reproduce the schoolbook
+    /// `mul_into(&z, &z)` recurrence bit for bit at every stored step.
+    #[test]
+    fn build_squaring_matches_schoolbook_reference() {
+        let cases: [(f64, f64, u32, u32); 6] = [
+            (-0.6, 0.0, 160, 60),
+            (-0.75, 0.1, 200, 40),
+            (-1.0, 0.0, 160, 30),
+            (0.5, 0.0, 118, 24),
+            (0.25, 0.5, 1184, 20),
+            (-1.749_438_805_518_34, 6e-16, 1000, 30),
+        ];
+        for &(re, im, frac, max_iter) in &cases {
+            let cre0 = FxN::from_f64(re, frac);
+            let cim0 = FxN::from_f64(im, frac);
+            let mut r = ReferenceOrbitN::new();
+            r.build_full_into(&cre0, &cim0, max_iter, frac);
+
+            let mut cre = cre0;
+            cre.rescale_up(frac);
+            let mut cim = cim0;
+            cim.rescale_up(frac);
+            let mut zx = FxN::zero(frac);
+            let mut zy = FxN::zero(frac);
+            let mut scratch = [0u64; MUL_LIMBS];
+            let mut wild_at = None;
+            for n in 0..=max_iter as usize {
+                assert_eq!(
+                    r.zre[n].to_bits(),
+                    zx.to_f64().to_bits(),
+                    "({re}, {im}) frac {frac} step {n}: zre"
+                );
+                assert_eq!(
+                    r.zim[n].to_bits(),
+                    zy.to_f64().to_bits(),
+                    "({re}, {im}) frac {frac} step {n}: zim"
+                );
+                if n == max_iter as usize {
+                    break;
+                }
+                // Schoolbook squares: the old `mul_into(&z, &z)` path.
+                let x2 = zx.mul_into(&zx, &mut scratch);
+                let y2 = zy.mul_into(&zy, &mut scratch);
+                if x2.to_f64() + y2.to_f64() > MAX_R2 {
+                    wild_at = Some(n as u32);
+                    break;
+                }
+                let zxy = zx.mul_into(&zy, &mut scratch);
+                let next_x = x2.sub(&y2).add(&cre);
+                zy = zxy.add(&zxy).add(&cim);
+                zx = next_x;
+            }
+            assert_eq!(
+                r.wild_from,
+                wild_at.unwrap_or(max_iter + 1),
+                "({re}, {im}) frac {frac}: wild_from"
+            );
         }
     }
 }

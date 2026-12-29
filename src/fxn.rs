@@ -304,6 +304,22 @@ impl FxN {
         self.mul_into(o, &mut scratch)
     }
 
+    /// Square with caller-supplied scratch: [`FxN::mul_into`]`(self, self)`
+    /// through the dedicated symmetric squaring kernel (identical product
+    /// limbs and rounding).
+    pub fn sqr_into(&self, scratch: &mut [u64; MUL_LIMBS]) -> FxN {
+        if self.is_zero() {
+            return FxN::zero(self.frac);
+        }
+        sqr_aligned(self, scratch)
+    }
+
+    /// [`FxN::sqr_into`] with stack-allocated scratch.
+    pub fn sqr(&self) -> FxN {
+        let mut scratch = [0u64; MUL_LIMBS];
+        self.sqr_into(&mut scratch)
+    }
+
     /// `self * k` for an f64 scalar, result on `self`'s grid. The exact
     /// product `mag·m·2^e` is shifted back onto the grid, rounding half-up
     /// — one rounding of ~2^-frac, invisible at every consumer's tolerance.
@@ -404,6 +420,18 @@ fn mul_aligned(a: &FxN, b: &FxN, scratch: &mut [u64; MUL_LIMBS]) -> FxN {
     FxN::from_limbs(&scratch[..len], neg, frac)
 }
 
+/// Square of a value, rounded half-up onto its own grid. Its product limbs
+/// equal [`mul_mag`]`(a, a)` exactly; only the redundant cross-products are
+/// skipped.
+fn sqr_aligned(a: &FxN, scratch: &mut [u64; MUL_LIMBS]) -> FxN {
+    let plen = sqr_mag(scratch, &a.mag[..a.len]);
+    debug_assert!(plen < MUL_LIMBS);
+    let frac = a.frac;
+    let len = shr_round_ip(scratch, plen, frac);
+    // A square is non-negative; the sign of zero is already false.
+    FxN::from_limbs(&scratch[..len], false, frac)
+}
+
 // ---------------------------------------------------------------------------
 // Unsigned magnitude helpers (little-endian u64 limbs, top limb normalized).
 // All write into caller stack buffers; no allocation anywhere.
@@ -492,6 +520,55 @@ fn mul_mag(out: &mut [u64], a: &[u64], b: &[u64]) -> usize {
         }
     }
     let mut len = a.len() + b.len();
+    while len > 0 && out[len - 1] == 0 {
+        len -= 1;
+    }
+    len
+}
+
+/// Symmetric squaring `a·a` with `n(n+1)/2` products, accumulated column by
+/// column. Writes every limb of the `2n`-limb product (including the final
+/// carry) without pre-zeroing, and trims trailing zero limbs like
+/// [`mul_mag`]; the limbs are mathematically unique, so they match
+/// `mul_mag(a, a)` bit for bit.
+fn sqr_mag(out: &mut [u64], a: &[u64]) -> usize {
+    let n = a.len();
+    if n == 0 {
+        return 0;
+    }
+    debug_assert!(2 * n <= out.len());
+    let mut carry: u128 = 0;
+    for k in 0..2 * n - 1 {
+        // Column k sums a_i·a_j over i+j=k: diagonal terms once and
+        // off-diagonal pairs doubled. The terms can exceed u128 (a single
+        // doubled 128-bit product does), so `acc` holds the low 128 bits
+        // and `hi` counts multiples of 2^128.
+        let mut acc: u128 = carry;
+        let mut hi: u64 = 0;
+        let lo = k.saturating_sub(n - 1);
+        let hi_i = k.min(n - 1);
+        for i in lo..=hi_i {
+            let j = k - i;
+            if i > j {
+                break;
+            }
+            let p = (a[i] as u128) * (a[j] as u128);
+            let (s, c) = acc.overflowing_add(p);
+            acc = s;
+            hi += c as u64;
+            if i != j {
+                let (s, c) = acc.overflowing_add(p);
+                acc = s;
+                hi += c as u64;
+            }
+        }
+        out[k] = acc as u64;
+        carry = (acc >> 64) + ((hi as u128) << 64);
+    }
+    // Final carry limb: the square fits in 2n limbs.
+    debug_assert!(carry >> 64 == 0);
+    out[2 * n - 1] = carry as u64;
+    let mut len = 2 * n;
     while len > 0 && out[len - 1] == 0 {
         len -= 1;
     }
@@ -910,6 +987,89 @@ mod tests {
         assert_eq!(a.mul_into(&c, &mut scratch), a.mul(&c));
     }
 
+    /// Limb-level squaring equivalence: every product limb (not just the
+    /// rounded FxN result) matches schoolbook `mul_mag(a, a)` for lengths
+    /// 1..=MAG_LIMBS, including zeros, all-ones and random limbs.
+    #[test]
+    fn sqr_mag_matches_mul_mag_limb_for_limb() {
+        let mut seed = 0x51A7_3C2D_9E41_B6F0u64;
+        let mut next = move || {
+            seed ^= seed >> 12;
+            seed ^= seed << 25;
+            seed ^= seed >> 27;
+            seed.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        let mut out = [0u64; MUL_LIMBS];
+        assert_eq!(sqr_mag(&mut out, &[]), 0);
+        for n in 1..=MAG_LIMBS {
+            for case in 0..120 {
+                let mut a = [0u64; MAG_LIMBS];
+                match case {
+                    0 => {} // all zero
+                    1 => a[..n].fill(u64::MAX),
+                    2 => {
+                        a[..n].fill(0);
+                        a[0] = 1;
+                    }
+                    _ => {
+                        for x in a[..n].iter_mut() {
+                            *x = next();
+                        }
+                        if case % 4 == 0 {
+                            // Sparse or short operands.
+                            let keep = 1 + (next() as usize % n);
+                            for x in a[keep..n].iter_mut() {
+                                *x = 0;
+                            }
+                        }
+                    }
+                }
+                let mut expect = [0u64; MUL_LIMBS];
+                let mut got = [0u64; MUL_LIMBS];
+                let elen = mul_mag(&mut expect, &a[..n], &a[..n]);
+                let glen = sqr_mag(&mut got, &a[..n]);
+                assert_eq!(elen, glen, "n={n} case={case}: trimmed length");
+                assert_eq!(expect[..2 * n], got[..2 * n], "n={n} case={case}: product limbs");
+            }
+        }
+    }
+
+    #[test]
+    fn sqr_matches_mul_and_sqr_into_reuses_scratch() {
+        let mut scratch = [0u64; MUL_LIMBS];
+        scratch.fill(u64::MAX);
+        let zero = FxN::zero(200);
+        assert_eq!(zero.sqr(), zero);
+        assert_eq!(zero.sqr_into(&mut scratch), zero);
+        for &frac in &[50u32, 118, 200, 400, 800, 1185] {
+            for &(x, y) in &[
+                (0.0, 0.0),
+                (-0.0, 0.0),
+                (1.0, 0.0),
+                (-1.0, 0.0),
+                (0.3, -0.0),
+                (-1.75, 6e-16),
+                (1.0 + 1e-12, 1.0 - 1e-12),
+                (16.0, -16.0),
+            ] {
+                let a = fxn(x, frac);
+                let b = fxn(y, frac);
+                assert_eq!(a.sqr(), a.mul(&a), "frac {frac}: {x}");
+                let got = a.sqr_into(&mut scratch);
+                assert_eq!(got, a.mul(&a), "frac {frac}: sqr_into {x}");
+                assert_eq!(b.sqr(), b.mul(&b), "frac {frac}: {y}");
+                assert_eq!(b.sqr_into(&mut scratch), b.mul(&b), "frac {frac}: sqr_into {y}");
+            }
+        }
+        // Mixed-frac operands still align for mul; self-square stays on its
+        // own grid and matches mul(self, self) exactly.
+        for &frac in &[50u32, 200, 1185] {
+            let a = fxn(-1.749_438_805_518_34, frac);
+            let p = a.mul(&a);
+            assert_eq!(a.sqr(), p);
+        }
+    }
+
     /// Mixed-frac fuzz over random operands: the align-up paths, and the
     /// laws that survive the step-9 v1 removal — every f64 readback stays
     /// within a few grid ulps of the f64-exact result, and `mul` is exactly
@@ -966,6 +1126,7 @@ mod tests {
                 // within the product's own scale.
                 let prod = na.mul(&nb);
                 assert_eq!(prod, nb.mul(&na), "mul commutativity frac {frac} i {i}");
+                assert_eq!(na.sqr(), na.mul(&na), "sqr frac {frac} i {i}");
                 near(prod.to_f64(), a * b, 3.0 * s.max(1.0));
                 // mul_f64 / add_f64 against the f64-exact results.
                 near(na.mul_f64(k).to_f64(), a * k, 3.0 * s * k.abs().max(1.0));

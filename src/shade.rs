@@ -1608,16 +1608,19 @@ fn add_signed_limbs<const N: usize>(
     }
 }
 
+/// Shared scratch size for one full product of two N-limb operands; the
+/// widest [`shade_fixed`] instantiation is `REDERIVE_MAX_LIMBS` limbs.
+const PROD_SCRATCH_LIMBS: usize = 2 * REDERIVE_MAX_LIMBS;
+
+/// Full `2N`-limb schoolbook product of two N-limb magnitudes. Writes only
+/// the used `2N` limbs of `prod` (zeroing them first); arithmetic identical
+/// to the old local `[u64; 40]` product.
 #[inline]
 #[allow(clippy::needless_range_loop)]
-fn mul_limbs<const N: usize>(
-    a: [u64; N],
-    aneg: bool,
-    b: [u64; N],
-    bneg: bool,
-    frac: u32,
-) -> ([u64; N], bool) {
-    let mut prod = [0u64; 40];
+fn mul_prod_limbs<const N: usize>(prod: &mut [u64], a: &[u64; N], b: &[u64; N]) {
+    debug_assert!(prod.len() >= 2 * N);
+    let prod = &mut prod[..2 * N];
+    prod.fill(0);
     for k in 0..N {
         let mut carry = 0u128;
         for j in 0..N {
@@ -1627,19 +1630,80 @@ fn mul_limbs<const N: usize>(
         }
         prod[k + N] = prod[k + N].wrapping_add(carry as u64);
     }
+}
+
+/// Full `2N`-limb symmetric square: `N(N+1)/2` products accumulated column
+/// by column, every product limb written (including the final carry) with
+/// no pre-zeroing. The full product of N-limb operands fits in `2N` limbs,
+/// so its limbs are mathematically unique and match [`mul_prod_limbs`]`(a, a)`
+/// bit for bit.
+#[inline]
+#[allow(clippy::needless_range_loop)]
+fn sq_prod_limbs<const N: usize>(prod: &mut [u64], a: &[u64; N]) {
+    debug_assert!(prod.len() >= 2 * N);
+    if N == 0 {
+        return;
+    }
+    let prod = &mut prod[..2 * N];
+    let mut carry: u128 = 0;
+    for k in 0..2 * N - 1 {
+        // Column k = sum_{i+j=k} a_i·a_j: diagonal once, off-diagonal pairs
+        // doubled. A doubled product can exceed u128, so `acc` holds the
+        // low 128 bits and `hi` counts multiples of 2^128.
+        let mut acc: u128 = carry;
+        let mut hi: u64 = 0;
+        let lo = k.saturating_sub(N - 1);
+        let hi_i = k.min(N - 1);
+        for i in lo..=hi_i {
+            let j = k - i;
+            if i > j {
+                break;
+            }
+            let p = (a[i] as u128) * (a[j] as u128);
+            let (s, c) = acc.overflowing_add(p);
+            acc = s;
+            hi += c as u64;
+            if i != j {
+                let (s, c) = acc.overflowing_add(p);
+                acc = s;
+                hi += c as u64;
+            }
+        }
+        prod[k] = acc as u64;
+        carry = (acc >> 64) + ((hi as u128) << 64);
+    }
+    debug_assert!(carry >> 64 == 0);
+    prod[2 * N - 1] = carry as u64;
+}
+
+/// Shift a full `2N`-limb product right by `frac` bits, rounding half-up,
+/// and load the low N limbs of the result with its sign. The window and
+/// overflow checks are the old `mul_limbs` extraction verbatim; initial
+/// carry reads beyond `2N` limbs are zero (the old `[u64; 40]` product was
+/// zero-filled there, and small N / large frac grids can reach them).
+#[inline]
+#[allow(clippy::needless_range_loop)]
+fn round_limbs<const N: usize>(
+    prod: &[u64],
+    xor_neg: bool,
+    frac: u32,
+) -> ([u64; N], bool) {
+    debug_assert!(prod.len() >= 2 * N);
     let word = (frac / 64) as usize;
     let bit = frac % 64;
     let mut out = [0u64; N];
     let mut carry: u128 = if frac == 0 {
         0
     } else if bit == 0 {
-        if word > 0 {
+        if word > 0 && word - 1 < 2 * N {
             ((prod[word - 1] >> 63) & 1) as u128
         } else {
             0
         }
-    } else {
+    } else if word < 2 * N {
         ((prod[word] >> (bit - 1)) & 1) as u128
+    } else {
+        0
     };
     let mut overflow = false;
     for k in 0..N {
@@ -1674,8 +1738,31 @@ fn mul_limbs<const N: usize>(
         carry == 0 && !overflow,
         "mul_limbs overflow (N={N}, frac={frac}): the integer part is undersized"
     );
-    let neg = (aneg ^ bneg) && out.iter().any(|&x| x != 0);
+    let neg = xor_neg && out.iter().any(|&x| x != 0);
     (out, neg)
+}
+
+#[inline]
+fn mul_limbs<const N: usize>(
+    prod: &mut [u64],
+    a: &[u64; N],
+    aneg: bool,
+    b: &[u64; N],
+    bneg: bool,
+    frac: u32,
+) -> ([u64; N], bool) {
+    mul_prod_limbs::<N>(prod, a, b);
+    round_limbs::<N>(&prod[..2 * N], aneg ^ bneg, frac)
+}
+
+#[inline]
+fn sq_limbs<const N: usize>(
+    prod: &mut [u64],
+    a: &[u64; N],
+    frac: u32,
+) -> ([u64; N], bool) {
+    sq_prod_limbs::<N>(prod, a);
+    round_limbs::<N>(&prod[..2 * N], false, frac)
 }
 
 fn shade_fixed<const N: usize>(
@@ -1712,15 +1799,16 @@ fn shade_fixed<const N: usize>(
     let cys = (cym, ny && ly.iter().any(|&x| x != 0));
     let mut zx = ([0u64; N], false);
     let mut zy = ([0u64; N], false);
+    let mut scratch = [0u64; PROD_SCRATCH_LIMBS];
     let mut iter = 0u32;
     while iter < max_iter {
-        let x2 = mul_limbs(zx.0, zx.1, zx.0, zx.1, frac);
-        let y2 = mul_limbs(zy.0, zy.1, zy.0, zy.1, frac);
+        let x2 = sq_limbs::<N>(&mut scratch, &zx.0, frac);
+        let y2 = sq_limbs::<N>(&mut scratch, &zy.0, frac);
         let m = limbs_to_f64(&x2.0, frac) + limbs_to_f64(&y2.0, frac);
         if m > BAIL_SQUARED {
             return palette.color(smooth_count(iter, m));
         }
-        let zxy = mul_limbs(zx.0, zx.1, zy.0, zy.1, frac);
+        let zxy = mul_limbs::<N>(&mut scratch, &zx.0, zx.1, &zy.0, zy.1, frac);
         let nx = add_signed_limbs::<N>(add_signed_limbs(x2, (y2.0, !y2.1)), cxs);
         let zxy2 = (zxy.0, zxy.1);
         let zxy_plus = add_signed_limbs::<N>(zxy2, zxy2);
@@ -1821,13 +1909,13 @@ pub(crate) fn march_fxn(
 ) -> Option<(u32, f64)> {
     let mut scratch = [0u64; MUL_LIMBS];
     while iter < max_iter {
-        let m = zx.mul_into(&zx, &mut scratch).to_f64() + zy.mul_into(&zy, &mut scratch).to_f64();
+        let m = zx.sqr_into(&mut scratch).to_f64() + zy.sqr_into(&mut scratch).to_f64();
         if m > BAIL_SQUARED {
             return Some((iter, m));
         }
         let zxy = zx.mul_into(&zy, &mut scratch);
-        let x2 = zx.mul_into(&zx, &mut scratch);
-        let y2 = zy.mul_into(&zy, &mut scratch);
+        let x2 = zx.sqr_into(&mut scratch);
+        let y2 = zy.sqr_into(&mut scratch);
         let next_x = x2.sub(&y2).add(cx);
         let next_y = zxy.add(&zxy).add(cy);
         zx = next_x;
@@ -1857,13 +1945,13 @@ pub(crate) fn tail_start_unreliable(
     let eps = FxN::from_f64(probe_eps, frac);
     let march_from = |zx: FxN, zy: FxN| -> Option<(u32, f64)> {
         let mut scratch = [0u64; MUL_LIMBS];
-        let m0 = zx.mul_into(&zx, &mut scratch).to_f64() + zy.mul_into(&zy, &mut scratch).to_f64();
+        let m0 = zx.sqr_into(&mut scratch).to_f64() + zy.sqr_into(&mut scratch).to_f64();
         if m0 > BAIL_SQUARED {
             return Some((wild - 1, m0));
         }
         let zxy = zx.mul_into(&zy, &mut scratch);
-        let x2 = zx.mul_into(&zx, &mut scratch);
-        let y2 = zy.mul_into(&zy, &mut scratch);
+        let x2 = zx.sqr_into(&mut scratch);
+        let y2 = zy.sqr_into(&mut scratch);
         let next_x = x2.sub(&y2).add(cx);
         let next_y = zxy.add(&zxy).add(cy);
         march_fxn(next_x, next_y, cx, cy, wild, max_iter)
@@ -1898,26 +1986,26 @@ pub(crate) fn tail_escape_unreliable(
     let eps = FxN::from_f64(probe_eps, frac);
     let base = {
         let mut scratch = [0u64; MUL_LIMBS];
-        let m0 = zx0.mul_into(&zx0, &mut scratch).to_f64() + zy0.mul_into(&zy0, &mut scratch).to_f64();
+        let m0 = zx0.sqr_into(&mut scratch).to_f64() + zy0.sqr_into(&mut scratch).to_f64();
         if m0 > BAIL_SQUARED {
             Some((wild - 1, m0))
         } else {
             let zxy = zx0.mul_into(&zy0, &mut scratch);
-            let x2 = zx0.mul_into(&zx0, &mut scratch);
-            let y2 = zy0.mul_into(&zy0, &mut scratch);
+            let x2 = zx0.sqr_into(&mut scratch);
+            let y2 = zy0.sqr_into(&mut scratch);
             march_fxn(x2.sub(&y2).add(cx), zxy.add(&zxy).add(cy), cx, cy, wild, max_iter)
         }
     };
     let Some((base_it, _)) = base else { return false; };
     let march_from = |zx: FxN, zy: FxN| -> Option<(u32, f64)> {
         let mut scratch = [0u64; MUL_LIMBS];
-        let m0 = zx.mul_into(&zx, &mut scratch).to_f64() + zy.mul_into(&zy, &mut scratch).to_f64();
+        let m0 = zx.sqr_into(&mut scratch).to_f64() + zy.sqr_into(&mut scratch).to_f64();
         if m0 > BAIL_SQUARED {
             return Some((wild - 1, m0));
         }
         let zxy = zx.mul_into(&zy, &mut scratch);
-        let x2 = zx.mul_into(&zx, &mut scratch);
-        let y2 = zy.mul_into(&zy, &mut scratch);
+        let x2 = zx.sqr_into(&mut scratch);
+        let y2 = zy.sqr_into(&mut scratch);
         let next_x = x2.sub(&y2).add(cx);
         let next_y = zxy.add(&zxy).add(cy);
         march_fxn(next_x, next_y, cx, cy, wild, max_iter)
@@ -1969,8 +2057,8 @@ pub(crate) fn shade_direct_from(
     while iter < max_iter {
         #[cfg(test)]
         TEMP_STEPS.fetch_add(1, Ordering::Relaxed);
-        let x2 = zx.mul_into(&zx, &mut scratch);
-        let y2 = zy.mul_into(&zy, &mut scratch);
+        let x2 = zx.sqr_into(&mut scratch);
+        let y2 = zy.sqr_into(&mut scratch);
         // f64 approximations suffice for the bail-out test: values stay
         // bounded by it, and 2^-53 relative is invisible next to 256.
         m = x2.to_f64() + y2.to_f64();
@@ -5373,8 +5461,8 @@ mod tests {
             let mut m = 0.0f64;
             let mut iter = 0u32;
             while iter < max_iter {
-                let x2 = zx.mul_into(&zx, &mut scratch);
-                let y2 = zy.mul_into(&zy, &mut scratch);
+                let x2 = zx.sqr_into(&mut scratch);
+                let y2 = zy.sqr_into(&mut scratch);
                 m = x2.to_f64() + y2.to_f64();
                 if m > 256.0 { break; }
                 let zxy = zx.mul_into(&zy, &mut scratch);
@@ -5396,8 +5484,8 @@ mod tests {
             let m = 0.0f64; // deliberately never computed — that's the point
             let mut iter = 0u32;
             while iter < max_iter {
-                let x2 = zx.mul_into(&zx, &mut scratch);
-                let y2 = zy.mul_into(&zy, &mut scratch);
+                let x2 = zx.sqr_into(&mut scratch);
+                let y2 = zy.sqr_into(&mut scratch);
                 let zxy = zx.mul_into(&zy, &mut scratch);
                 let next_x = x2.sub(&y2).add(&cx);
                 zy = zxy.add(&zxy).add(&cy);
@@ -8349,5 +8437,203 @@ mod tests {
             );
             assert_eq!(fast, generic, "deepest-grid Mismatch at ({x}, {y})");
         }
+    }
+
+    /// The old `mul_limbs` exactly as it stood before the fixed-point fast
+    /// paths (local zero-filled `[u64; 40]` scratch), for limb-level
+    /// equivalence tests.
+    #[allow(clippy::needless_range_loop)]
+    fn old_mul_limbs_ref<const N: usize>(
+        a: [u64; N],
+        aneg: bool,
+        b: [u64; N],
+        bneg: bool,
+        frac: u32,
+    ) -> ([u64; N], bool) {
+        let mut prod = [0u64; 40];
+        for k in 0..N {
+            let mut carry = 0u128;
+            for j in 0..N {
+                let t = prod[k + j] as u128 + a[k] as u128 * b[j] as u128 + carry;
+                prod[k + j] = t as u64;
+                carry = t >> 64;
+            }
+            prod[k + N] = prod[k + N].wrapping_add(carry as u64);
+        }
+        let word = (frac / 64) as usize;
+        let bit = frac % 64;
+        let mut out = [0u64; N];
+        let mut carry: u128 = if frac == 0 {
+            0
+        } else if bit == 0 {
+            if word > 0 {
+                ((prod[word - 1] >> 63) & 1) as u128
+            } else {
+                0
+            }
+        } else {
+            ((prod[word] >> (bit - 1)) & 1) as u128
+        };
+        let mut overflow = false;
+        for k in 0..N {
+            let lo_idx = word + k;
+            let hi_idx = word + k + 1;
+            let mut v = 0u128;
+            if lo_idx < 2 * N {
+                v = (prod[lo_idx] as u128) >> bit;
+            }
+            if bit != 0 && hi_idx < 2 * N {
+                let hi = (prod[hi_idx] as u128) << (64 - bit);
+                v |= hi & u64::MAX as u128;
+                if k == N - 1 {
+                    overflow |= hi >> 64 != 0;
+                }
+            }
+            let t = v + carry;
+            out[k] = t as u64;
+            carry = t >> 64;
+        }
+        overflow |= prod[(word + N + 1).min(2 * N)..2 * N].iter().any(|&x| x != 0);
+        debug_assert!(
+            carry == 0 && !overflow,
+            "old mul_limbs overflow (N={N}, frac={frac}): the integer part is undersized"
+        );
+        let neg = (aneg ^ bneg) && out.iter().any(|&x| x != 0);
+        (out, neg)
+    }
+
+    fn check_sq_limbs_for_n<const N: usize>(seed: u64) {
+        let mut s = seed;
+        let mut next = move || {
+            s ^= s >> 12;
+            s ^= s << 25;
+            s ^= s >> 27;
+            s.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        // Raw product equality on arbitrary full-width limbs: every limb of
+        // the 2N-limb product must match, even when rounding/comparison of
+        // the N-limb window would reject it.
+        for trial in 0..32 {
+            let mut a = [0u64; N];
+            for x in a.iter_mut() {
+                *x = next();
+            }
+            if trial == 0 {
+                a.fill(u64::MAX);
+            }
+            if trial == 1 {
+                a.fill(0);
+                a[0] = 1;
+            }
+            let mut pm = [0xA5A5_5A5A_DEAD_BEEFu64; PROD_SCRATCH_LIMBS];
+            let mut ps = [0x5A5A_A5A5_BEEF_DEADu64; PROD_SCRATCH_LIMBS];
+            mul_prod_limbs::<N>(&mut pm, &a, &a);
+            sq_prod_limbs::<N>(&mut ps, &a);
+            assert_eq!(pm[..2 * N], ps[..2 * N], "N={N} trial={trial}: product limbs");
+        }
+
+        // Rounded output vs the old implementation across production and
+        // out-of-range fracs (the latter exercise the zero guard for carry
+        // reads at indices >= 2N). Operands are bounded so the product fits
+        // the N-limb window; debug_assert overflow checks stay live.
+        let mut fracs: Vec<u32> = (0..=64 * N as u32).collect();
+        fracs.extend([
+            64 * N as u32 + 1,
+            2 * 64 * N as u32 - 1,
+            2 * 64 * N as u32,
+            2 * 64 * N as u32 + 63,
+        ]);
+        for &frac in &fracs {
+            for trial in 0..2 {
+                let mut a = [0u64; N];
+                for x in a.iter_mut() {
+                    *x = next();
+                }
+                let max_bits = ((64 * N + frac as usize) / 2).saturating_sub(2).max(1);
+                for (k, x) in a.iter_mut().enumerate() {
+                    let start = k * 64;
+                    if start >= max_bits {
+                        *x = 0;
+                    } else if start + 64 > max_bits {
+                        let keep = max_bits - start;
+                        *x &= (1u64 << keep) - 1;
+                    }
+                }
+                let aneg = (next() & 1) != 0;
+                let mut pm = [0xDEAD_BEEF_CAFE_BABEu64; PROD_SCRATCH_LIMBS];
+                let mut ps = [0xCAFE_BABE_DEAD_BEEFu64; PROD_SCRATCH_LIMBS];
+                let got_mul = mul_limbs::<N>(&mut pm, &a, aneg, &a, aneg, frac);
+                let got_sq = sq_limbs::<N>(&mut ps, &a, frac);
+                let old = old_mul_limbs_ref::<N>(a, aneg, a, aneg, frac);
+                assert_eq!(got_mul, old, "N={N} frac={frac} trial={trial}: mul_limbs vs old");
+                assert_eq!(got_sq, got_mul, "N={N} frac={frac} trial={trial}: sq_limbs vs mul_limbs");
+                // Zero operand/square stays zero on the same grid.
+                let z = [0u64; N];
+                let mut pz = [0u64; PROD_SCRATCH_LIMBS];
+                assert_eq!(sq_limbs::<N>(&mut pz, &z, frac), ([0u64; N], false));
+            }
+        }
+    }
+
+    #[test]
+    fn sq_limbs_matches_old_limbs_across_n_and_frac_grids() {
+        macro_rules! check {
+            ($($n:literal),* $(,)?) => { $( check_sq_limbs_for_n::<$n>(0x9E37_79B9_7F4A_7C15 ^ $n as u64); )* };
+        }
+        check!(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19);
+    }
+
+    fn check_shade_fixed_for_n<const N: usize>(seed: u64) {
+        let mut s = seed;
+        let mut next = move || {
+            s ^= s >> 12;
+            s ^= s << 25;
+            s ^= s >> 27;
+            s.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        let palette = Palette::build(18.57);
+        // Grids whose rederive_limbs is N, including both edges of the band.
+        let lo = (64 * N as u32).saturating_sub(87);
+        let hi = 64 * N as u32 - 24;
+        let fracs = [lo, (lo + hi) / 2, hi];
+        for &frac in &fracs {
+            assert_eq!(rederive_limbs(frac), N, "frac {frac} should need {N} limbs");
+            let mut points = vec![
+                (0.25f64, 0.0f64),
+                (-0.75, 0.1),
+                (-1.0, 0.0),
+                (0.1, 0.5),
+            ];
+            for _ in 0..2 {
+                let u = (next() >> 11) as f64 * (1.0 / (1u64 << 53) as f64);
+                let v = (next() >> 11) as f64 * (1.0 / (1u64 << 53) as f64);
+                points.push((-1.5 + 2.0 * u, -1.0 + 2.0 * v));
+            }
+            for &(x, y) in &points {
+                let cx = FxN::from_f64(x, frac);
+                let cy = FxN::from_f64(y, frac);
+                let fast = shade_fixed::<N>(&cx, &cy, frac, 96, &palette);
+                let generic = shade_direct_from(
+                    FxN::zero(frac),
+                    FxN::zero(frac),
+                    cx,
+                    cy,
+                    0,
+                    96,
+                    &palette,
+                );
+                assert_eq!(fast, generic, "N={N} frac={frac}: pixel ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn shade_fixed_matches_generic_across_all_limb_counts() {
+        let _lock = FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_distance_estimate(false);
+        macro_rules! check {
+            ($($n:literal),* $(,)?) => { $( check_shade_fixed_for_n::<$n>(0x1234_5678_9ABC_DEF1 ^ $n as u64); )* };
+        }
+        check!(2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19);
     }
 }
